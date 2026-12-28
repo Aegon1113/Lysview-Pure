@@ -1,0 +1,11 @@
+build/
+__pycache__/
+
+# Lysview Pure, 2026-12-28. Exclude local build and verification artifacts.
+.venv/
+.DS_Store
+*.log
+*.pyc
+*.zip
+.vscode/
+.env

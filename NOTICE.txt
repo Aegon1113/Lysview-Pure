@@ -1,0 +1,61 @@
+Lysview | Personal, noncommercial project
+Experimental. Not affiliated with Volvo or Apple.
+
+Copyright (C) 2026 Zephyre195
+Copyright (C) 2026 aaayd (https://github.com/aaayd): the window, log, H.264, video decoder and drawing code come from
+SensusAuto 0.1.0-beta and SensusMirror 0.2.2-beta (https://github.com/aaayd/SPAppstore-Repo, branch beta).
+
+This program is free software: GNU General Public License version 2, see GPL-2.0.txt. It comes without any warranty.
+Its source code goes with every copy, or is offered where the copy came from.
+
+The small runtime and CE build tools are by X119 and OpenIHU contributors: see openihu.txt (MIT).
+Credit to sls13n for Sensus Qt interface research (MIT).
+OpenIHU also showed that CarPlay can fill a Sensus screen, and what size in millimetres it needs.
+
+No vehicle software, CarPlay implementation or Qt libraries are included.
+
+Lysview Pure, derived from Lystic317/lysviewv2.0 at 3d4481f. Changes documented in README.md.
+0.2.1 bench uses a separate test package ID and checks the installed path before creating logs.
+0.2.2 bench revises screen handoff, touch restoration and audio classification. Hardware validation pending.
+0.2.3 bench adds session-aware decoder and graphics handoff, buffer checks and simulated stress tests.
+0.2.4 bench checks the full startup path, handles stalled rendering and priority transitions, and guards parameter restoration.
+0.2.5 bench uses project-generated mist and lake artwork, time-based QML themes and revised status controls.
+Experimental display-only build. Vehicle and hardware compatibility have not been verified.
+
+Lysview Pure 0.2.5, modified 2026-12-28.
+Source baseline: https://github.com/Lystic317/lysviewv2.0/tree/3d4481ffd7759bb0c4a5098dffde387fb5875c3f
+The original application notices above are retained. Source paths and changes are
+listed in SOURCES.md and CHANGELOG.md in the source distribution.
+The app uses GPL version 2 (LICENSE in source, GPL-2.0.txt in the packaged app).
+OpenIHU SDK: https://github.com/x119/OpenIHU/tree/86e343f82b2eb9caf185333b2bb8203b89286e3e/sdk
+MIT terms: ihu/openihu/LICENSE in source, openihu.txt in the packaged app.
+The separate SPAppstore build helpers in ihu/ are covered by ihu/LICENSE.md.
+Required Notice: Copyright (c) 2026 aaayd (https://github.com/aaayd)
+https://polyformproject.org/licenses/noncommercial/1.0.0/
+
+Saki (sls13n) - HMI research and tile registration reference
+https://github.com/sls13n/sensus-sdk
+https://github.com/sls13n/sensus-capture
+The following notice is from sensus-capture/LICENSE.
+
+MIT License
+
+Copyright (c) 2026 sls13n
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
