@@ -13,11 +13,22 @@
 
 | 日出 · 06:00 至 15:59 | 黄昏 · 16:00 至次日 05:59 |
 |:---:|:---:|
-| ![日出全屏连接页](docs/sun-ready.png) | ![黄昏全屏连接页](docs/dusk-ready.png) |
+| <img src="https://github.com/user-attachments/assets/38eddad0-4a77-46b9-a5f6-6c02765c63fe" alt="日出全屏连接页" width="340"> | <img src="https://github.com/user-attachments/assets/e5733f7c-fb2f-403c-909c-7f8aed0c5c80" alt="黄昏全屏连接页" width="340"> |
+| [查看日出原图](docs/sun-ready.png) | [查看黄昏原图](docs/dusk-ready.png) |
 
-<img align="left" src="docs/icon.png" alt="薄雾雷神之锤应用图标" width="88">
+<details>
+<summary>查看故障提示和视频停用界面</summary>
 
-四种入口全天使用薄雾单灯图标。展开卡片和全屏页按车机本地时间切换双灯湖景。投屏或原车接管时暂停界面计时并清空背景图源。截图来自桌面 Qt 离屏测试。
+| 暂时不可用 · 可以重试 | 视频已停用 · 退出应用 |
+|:---:|:---:|
+| <img src="https://github.com/user-attachments/assets/deef3f3d-ff40-4170-8d94-5508ccf19f22" alt="视频暂时不可用，可重试" width="340"> | <img src="https://github.com/user-attachments/assets/0cfb2ba7-da58-4c5f-8c67-3e56e34bd5fc" alt="视频已停用，提示退出应用" width="340"> |
+| [查看重试原图](docs/dusk-retry.png) | [查看停用原图](docs/dusk-locked.png) |
+
+</details>
+
+<img align="left" src="https://github.com/user-attachments/assets/0a9d54e8-485f-4572-bf4c-805b80caeaa0" alt="薄雾雷神之锤应用图标" width="88">
+
+四种入口全天使用[薄雾单灯图标](docs/icon.png)。展开卡片和全屏页按车机本地时间切换双灯湖景。投屏或原车接管时暂停界面计时并清空背景图源。截图来自桌面 Qt 离屏测试。
 
 <br clear="left">
 
