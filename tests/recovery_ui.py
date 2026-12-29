@@ -120,12 +120,14 @@ def ui_stale_collapse():
     pending_frames = [x for x in soon_done if x[1].__qualname__ == 'Car.phone_takes.<locals>.picture']
     assert len(pending_frames) == 1
     soon_done.remove(pending_frames[0])
-    check("stale feed reaches recovery panel", until(lambda:props["live"] == -5, 12000))
+    advance(12000)
     s = mark("stale")
-    check("no picture before cancellation", not s["pictureHeight"] and s["sessionWanted"], s)
+    check("unchanged active stream stays visible and interactive",
+          s["pictureHeight"] == 856 and s["live"] == 2 and s["sessionWanted"] and
+          Car.says == [3] and tap(757,911), s)
     place(2); advance(1400)
     h = mark("collapsed")
-    check("collapse cancels a stale projection", not h["sessionWanted"] and not h["pictureHeight"] and
+    check("collapse cancels a quiet projection", not h["sessionWanted"] and not h["pictureHeight"] and
           not h["decoder"] and h["outstanding"] == 0, h)
     place(4); advance(2000)
     a = mark("reopened")

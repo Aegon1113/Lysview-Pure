@@ -1,6 +1,6 @@
 /* Upstream: https://github.com/Lystic317/lysviewv2.0/blob/3d4481ffd7759bb0c4a5098dffde387fb5875c3f/view/screen.c
  * Rendering via aaayd/SensusAuto.
- * Lysview Pure, modified 2026-12-29: Isolate the native picture from Qt viewport, colour and sample masks.
+ * Lysview Pure, modified 2026-12-29: Preserve Qt state and reuse renderer objects on camera handback.
  * See SOURCES.md and NOTICE.txt for authors and licenses.
  */
 /* screen.c - the iPhone's picture, two OpenGL ES 2 textures (brightness, and colour in pairs), drawn over Qt's own drawing.
@@ -57,6 +57,9 @@ static unsigned program, texture[2];
 static int crop_location;
 static int tex_w, tex_h;
 static u32 texture_session;
+static void *resource_context, *resource_display;
+static u32 resource_epoch;
+static int context_gap;
 _Atomic unsigned screen_drawn;
 static _Atomic u32 presented_session;
 static _Atomic int failed;                            /* shared by the GUI, rendering and CarPlay threads */
@@ -226,6 +229,79 @@ static void restore_pixels(const pixel_store *old, int read)
 
 #include "direct.h"
 
+/* Context handles and object names may be recycled by the driver after
+ * window recreation. On a handoff verify the linked shader interfaces too,
+ * even if all numeric names happen to be valid in this context. */
+static int own_program(unsigned name, int crop, int dims, int raster)
+{
+  int linked = 0;
+  if (!glIsProgram(name)) return 0;
+  glGetProgramiv(name, LINKED, &linked);
+  if (!linked || glGetUniformLocation(name, "crop") != crop ||
+      glGetUniformLocation(name, "y") < 0) return 0;
+  if (dims < 0) return glGetUniformLocation(name, "c") >= 0;
+  return glGetUniformLocation(name, "dims") == dims &&
+         glGetUniformLocation(name, "raster") == raster;
+}
+
+/* Qt can alternate between live, non-sharing contexts. Forgetting the
+ * original names would allocate a new texture pair on every return.
+ * Only the rendering callback accesses this bounded table. It contains
+ * no decoder buffers, EGL images, display leases or published frames. */
+typedef struct {
+  void *ctx, *dpy;
+  unsigned prog, y, uv, packed;
+  int crop, packed_crop, dims, raster, order;
+} render_objects;
+enum { CONTEXT_SLOTS = 4 };
+static render_objects saved[CONTEXT_SLOTS];
+static int slot = -1;
+
+static void reset_objects(void)
+{
+  program = texture[0] = texture[1] = texture_session = 0;
+  state = tex_w = tex_h = crop_location = 0;
+  direct.shader = direct.checked = direct.ambiguous = 0;
+  direct.order = direct.slow = direct.width = direct.height = direct.rows = 0;
+  slot = -1;
+}
+
+static int select_resources(void *ctx, void *dpy, u32 epoch)
+{
+  int handoff = context_gap || resource_epoch != epoch;
+  resource_epoch = epoch;
+  context_gap = 0;
+  if (state > 0 && resource_context == ctx && resource_display == dpy &&
+      glIsProgram(program) && glIsTexture(texture[0]) && glIsTexture(texture[1]) &&
+      (!handoff || (own_program(program, crop_location, -1, -1) &&
+       (!direct.shader || own_program(direct.shader, direct.crop, direct.dims, direct.raster))))) return 0;
+  if (state > 0 && slot >= 0) {
+    saved[slot] = (render_objects){ resource_context, resource_display, program, texture[0], texture[1],
+                                   direct.shader, crop_location, direct.crop, direct.dims, direct.raster, direct.order };
+  }
+  reset_objects();
+  resource_context = ctx;
+  resource_display = dpy;
+  pixel_caps();
+  for (int i = 0; i < CONTEXT_SLOTS; ++i) {
+    const render_objects *r = &saved[i];
+    if (!r->prog) { if (slot < 0) slot = i; continue; }
+    if (r->ctx != ctx || r->dpy != dpy || !glIsTexture(r->y) || !glIsTexture(r->uv) ||
+        !own_program(r->prog, r->crop, -1, -1) ||
+        (r->packed && !own_program(r->packed, r->packed_crop, r->dims, r->raster))) continue;
+    /* Force an upload or a fresh import probe before drawing again.
+     * A cached object name never authorizes input or supplies a frame. */
+    slot = i;
+    program = r->prog; texture[0] = r->y; texture[1] = r->uv;
+    crop_location = r->crop; direct.shader = r->packed;
+    direct.crop = r->packed_crop; direct.dims = r->dims; direct.raster = r->raster;
+    direct.order = r->order;
+    state = 1;
+    break;
+  }
+  return !state;
+}
+
 static int set_up(void)
 {
   texture[0] = texture[1] = 0;
@@ -240,7 +316,7 @@ static int set_up(void)
     glTexParameteri(TEXTURE_2D, WRAP_T, CLAMP);
   }
   if (gl_failed("setup")) return -1;
-  LOG("[screen] set up");
+  if (slot >= 0) LOG("[screen] set up");
   return 1;
 }
 
@@ -268,6 +344,15 @@ static void draw_frame(int *leased)
   u32 epoch = layout_epoch;
   lock_out(&placement);
   if (screen_failed() || w <= 0 || h <= 0 || !carplay_drawable()) return;
+  /* A temporary gap between Qt contexts must not consume the first frame.
+   * These are driver calls, so perform them outside both application locks. */
+  void *ctx = direct.context ? direct.context() : 0;
+  if (direct.context && !ctx) { context_gap = 1; return; }
+  void *dpy = direct.display ? direct.display() : 0;
+  if ((direct.display && !dpy) || (!direct.context && !glGetString(GL_VER))) {
+    context_gap = 1;
+    return;
+  }
   u32 session = 0;
   int stride = 0, rows = 0;
   /* The UI can replace the surface while ownership is checked. Use
@@ -320,16 +405,7 @@ static void draw_frame(int *leased)
   glGetVertexAttribiv(0, ATTRIB_BUFFER, &source);
   glGetVertexAttribPointerv(0, ATTRIB_POINTER, &pointer);
   if (gl_failed("read state")) return;
-  /* Caps, uniform locations and texture allocation all belong to the
-   * current GL context. Recheck after camera or window recreation. */
-  if (state > 0 &&
-      (!glIsProgram(program) || !glIsTexture(texture[0]) || !glIsTexture(texture[1]))) {
-    state = tex_w = tex_h = 0; direct.shader = direct.checked = 0;
-    direct.ambiguous = 0;
-    LOG("[screen] rebuilding graphics resources after handoff");
-  }
-  int first = !state;
-  if (first) pixel_caps();
+  int first = select_resources(ctx, dpy, epoch);
   if (es3 && glVertexAttribDivisor) glGetVertexAttribiv(0, 0x88FE, &divisor);
   int switch_count = NUM_SWITCHES - !es3;
   glActiveTexture(TEXTURE0 + 1);
@@ -351,7 +427,8 @@ static void draw_frame(int *leased)
   if (first) state = set_up();
   if (state < 0) screen_fail();
   if (state > 0 && epoch == layout_epoch && video_current(session) && carplay_drawable()) {
-    imported = stride && direct_open(luma, cw, ch, rows, session);
+    if (stride) imported = direct_open(luma, cw, ch, rows, session);
+    if (imported < 0) { context_gap = 1; return; }
     if (screen_failed()) goto restore;
     if (!imported) {
       glUseProgram(program);
@@ -393,6 +470,16 @@ static void draw_frame(int *leased)
   }
 
 restore:
+  if (!context_current(ctx, dpy)) {
+    context_gap = 1;
+    /* Never restore Qt state to a replacement context. An outstanding
+     * native image remains quarantined until the process exits. */
+    if (direct.image) {
+      LOGE("[screen] context lost with a pending GPU reader");
+      screen_fail();
+    }
+    return;
+  }
   /* VertexAttribPointer captures its own array buffer, which can differ
    * from the final Qt array binding. Restore both before leaving Qt. */
   if (components && type) {
@@ -424,11 +511,18 @@ restore:
       if (++direct.slow >= 5) { supported = 0; LOG("[screen] slow direct rendering, reverting to upload"); }
     } else direct.slow = 0;
   }
-  if (stride && GetTickCount() - t >= DIRECT_SLOW_MS) pending = 0;
-  if (screen_failed()) {
-    if (program) glDeleteProgram(program);
+  /* Never evict objects owned by an inactive context. Beyond the
+   * cache limit use one draw's objects only, after restoring Qt and
+   * retiring any import, still on the context that created them. */
+  if (slot < 0 && state > 0 && !screen_failed() && !direct.image && context_current(ctx, dpy)) {
     glDeleteTextures(2, texture);
-  } else if (submitted && epoch == layout_epoch && video_current(session) && carplay_drawable() &&
+    glDeleteProgram(program);
+    if (direct.shader) glDeleteProgram(direct.shader);
+    reset_objects();
+    gl_failed("release temporary render objects");
+  }
+  if (stride && GetTickCount() - t >= DIRECT_SLOW_MS) pending = 0;
+  if (!screen_failed() && submitted && epoch == layout_epoch && video_current(session) && carplay_drawable() &&
              (!stride || GetTickCount() - t < DIRECT_SLOW_MS)) {
     /* A camera takeover or unplug may have happened inside glFinish.
      * Only a fresh frame from the active view may enable touch again. */
@@ -454,6 +548,10 @@ restore:
 
 void screen_draw(void)
 {
+  /* Overlapping afterRendering callbacks must not mutate the same GL
+   * bindings or release the other callback's video lease. */
+  static _Atomic int drawing;
+  if (__c11_atomic_exchange(&drawing, 1, __ATOMIC_ACQUIRE)) return;
   int leased = 0;
   draw_frame(&leased);
   /* If destruction failed, quarantine the reader. The decoder timeout
@@ -469,4 +567,5 @@ void screen_draw(void)
     direct_since = 0;
     if (!direct.image) video_done();
   }
+  __c11_atomic_store(&drawing, 0, __ATOMIC_RELEASE);
 }

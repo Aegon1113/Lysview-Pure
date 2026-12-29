@@ -50,3 +50,17 @@ with TemporaryDirectory() as folder:
         assert "deadbeef" not in text and ("记录可能不完整" in text) == any(expected)
         assert ("无法判断是否断线" in text) == (not raw.startswith(initial))
 print("PASS 7 / 7 diagnostics")
+
+from tools.session_report import event
+for line, label in [
+    ("[session] camera returned directly to authorized full view", "倒车后直接交还全屏，等待原生帧"),
+    ("[session] waiting for paired full camera return", "收到过渡布局，继续等待全屏授权"),
+    ("[session] camera matched preceding full view", "倒车与前次全屏已关联"),
+    ("[session] camera return cancelled by timeout or interruption", "倒车恢复已取消或超时"),
+    ("ERROR [screen] EGL ownership changed during import", "图形环境切换中失去缓冲归属，停止绘制"),
+    ("[view] entering the event loop", "应用进入事件循环"),
+    ("[view] exit 0", "应用事件循环已退出"),
+    ("[session] retry decoder once after reconnect", "恢复投屏时重试一次解码器"),
+]:
+    assert event(line) == label, line
+print("PASS 8 / 8 handback and exit markers")

@@ -1,12 +1,14 @@
 /* Lysview Pure 0.2.6, 2026-12-28. EGL native pixmap layout and packed NV12
  * approach from nis057489/Sensus-CarPlay-Core cfc112a, core/shared.c and
  * core/screen.c (GPL-2.0). Pure uses a short-lived image and a synchronous
- * completion barrier. Include only from screen.c with a current Qt GL context. */
+ * completion barrier. Include only from screen.c with a current Qt GL context.
+ * 2026-12-29: check EGL ownership on import and release across Qt handoffs. */
 #pragma once
 enum { FB = 0x8D40, FB_BINDING = 0x8CA6, READ_FB = 0x8CA8, READ_FB_BINDING = 0x8CAA,
        COLOR0 = 0x8CE0, COMPLETE = 0x8CD5,
        NEAREST = 0x2600, NATIVE_PIXMAP = 0x30B0 };
 static struct {
+  void *(*context)(void);
   void *(*display)(void);
   void *(*create)(void *, void *, unsigned, void *, const int *);
   unsigned (*destroy)(void *, void *);
@@ -19,7 +21,7 @@ static struct {
   unsigned (*status)(unsigned);
   void (*read)(int,int,int,int,unsigned,unsigned,void *);
   unsigned shader, tex;
-  void *image, *dpy;
+  void *image, *dpy, *owner;
   u32 checked;
   int order, slow, crop, dims, raster;
   int width, height, rows;
@@ -32,9 +34,11 @@ static void direct_init(HANDLE gl)
 {
   HANDLE egl = LoadLibraryW(L"libEGL.dll");
   if (!egl) return;
+  /* Context ownership matters for plain texture uploads as well. */
+  direct.context = GetProcAddressW(egl, L"eglGetCurrentContext");
+  direct.display = GetProcAddressW(egl, L"eglGetCurrentDisplay");
   void *(*resolve)(const char *) = GetProcAddressW(egl, L"eglGetProcAddress");
   if (!resolve) return;
-  direct.display = GetProcAddressW(egl, L"eglGetCurrentDisplay");
   direct.create = resolve("eglCreateImageKHR");
   direct.destroy = resolve("eglDestroyImageKHR");
   if (!direct.display || !direct.create || !direct.destroy) return;
@@ -125,18 +129,28 @@ static int inspect_image(const u8 *pixels, int rows, int h)
   return match == 3 ? 0 : match;
 }
 
+static int context_current(void *ctx, void *dpy)
+{
+  return (!direct.display || direct.display() == dpy) &&
+         (direct.context ? direct.context() == ctx : glGetString(GL_VER) != 0);
+}
+
+static int import_current(void)
+{
+  if (context_current(direct.owner, direct.dpy)) return 1;
+  LOGE("[screen] EGL ownership changed during import");
+  screen_fail();
+  return 0;
+}
+
 static void direct_close(void)
 {
   if (!direct.image) return;
   /* The rendering callback still owns the import. Losing the display or
    * failing to finish leaves the lease intact, even after a disconnect. */
-  if (direct.display() != direct.dpy) {
-    LOGE("[screen] EGL display changed during import");
-    screen_fail();
-    return;
-  }
+  if (!import_current()) return;
   direct.finish(); /* OMX must not reuse memory before sampling completes. */
-  if (gl_failed("finish direct rendering")) return;
+  if (!import_current() || gl_failed("finish direct rendering")) return;
   if (direct.tex) glDeleteTextures(1, &direct.tex);
   if (gl_failed("delete imported texture")) return;
   direct.tex = 0;
@@ -144,7 +158,7 @@ static void direct_close(void)
     /* One retry on this rendering thread while its display is still
      * current. Only a positive acknowledgement can retire this image. */
     supported = 0;
-    if (!screen_failed() && direct.display() == direct.dpy) {
+    if (!screen_failed() && import_current()) {
       LOG("[screen] retry EGL image destroy once, switching to upload");
       if (direct.destroy(direct.dpy, direct.image)) { direct.image = 0; return; }
     }
@@ -155,8 +169,10 @@ static void direct_close(void)
   direct.image = 0;
 }
 
+/* 1 imported, 0 use upload, -1 no longer in the context that saved Qt state. */
 static int direct_open(const u8 *pixels, int w, int h, int rows, u32 session)
 {
+  if (!context_current(resource_context, resource_display)) return -1;
   if (!supported || w != 748 || h < 4) return 0;
   /* Flat images do not identify RGBA/BGRA. Use the upload path briefly
    * without re-probing every repaint or disabling future sessions. */
@@ -169,10 +185,14 @@ static int direct_open(const u8 *pixels, int w, int h, int rows, u32 session)
   }
   static const int attrs[] = { 0x30D2, 1, 0x3038 };
   u32 pixmap[] = { 192, (u32)(rows * 3 / 2), 2, (u32)pixels };
-  direct.dpy = direct.display();
-  if (!direct.dpy) goto reject;
+  direct.owner = resource_context;
+  direct.dpy = resource_display;
   direct.image = direct.create(direct.dpy, 0, NATIVE_PIXMAP, pixmap, attrs);
-  if (!direct.image) goto reject;
+  if (!direct.image) {
+    if (!context_current(direct.owner, direct.dpy)) return -1;
+    goto reject;
+  }
+  if (!import_current()) return -1;
   glActiveTexture(TEXTURE0);
   glGenTextures(1, &direct.tex);
   /* Consume the creation error even for a zero name. A stale error at

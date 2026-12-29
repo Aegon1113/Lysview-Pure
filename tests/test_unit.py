@@ -627,6 +627,7 @@ def on_call(_uc, at, _size, _):
     # EGL imports only exist in dedicated direct-render scenarios.
     elif n == "eglGetProcAddress" and STORY.startswith("direct_"): r = stub(cstr(arg(0)))
     elif n == "eglGetCurrentDisplay": r = 3
+    elif n == "eglGetCurrentContext": r = 4
     elif n == "eglCreateImageKHR":
         assert not Decoder.imported and arg(2) == 0x30b0
         w,h,fmt,addr = struct.unpack("<4I", uc.mem_read(arg(3),16))

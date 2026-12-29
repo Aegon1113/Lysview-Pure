@@ -500,9 +500,9 @@ manifest = raw.removeprefix(codecs.BOM_UTF16_LE).decode("utf-16-le")
 check("manifest CRLF only", manifest.endswith("\r\n") and not re.search(r"(?<!\r)\n|\r(?!\n)", manifest))
 settings = configparser.ConfigParser(interpolation=None)
 settings.read_string(manifest)
-check("manifest v0.2.15", settings["Framework"]["BuildVersion"] == '"v0.2.15"')
+check("manifest v0.2.16", settings["Framework"]["BuildVersion"] == '"v0.2.16"')
 check("manifest Release", settings["Framework"]["AppStatus"] == '"Release"')
-for field, expected in (("ApplicationCategory", 3), ("AudioOutputPriority", 1), ("ApplicationVersion", 17)):
+for field, expected in (("ApplicationCategory", 3), ("AudioOutputPriority", 1), ("ApplicationVersion", 18)):
     check("packaged %s = %d" % (field, expected), re.search(r"(?m)^%s\s*=\s*%d\s*$" % (field, expected), manifest))
 with open(os.path.join(PKG, "Lysview.exe"), "rb") as f:
     executable = f.read().lower()

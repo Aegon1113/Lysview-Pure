@@ -57,14 +57,14 @@ void carplay_show(int on);                             /* it is shown whenever t
 enum { SURFACE_OFF, SURFACE_MOVING, SURFACE_TILE, SURFACE_FULL };
 void carplay_surface(int mode, int x, int y, int width, int height, int retain);
 void carplay_park(void);
-void carplay_granted(void);
+void carplay_granted(int camera);
 int carplay_wanted(void);
 int carplay_priority_clear(void);
 int carplay_entry_clear(void);
 int carplay_enter(void);
 void carplay_reconnect(void);
 void carplay_manual_full(void);
-int carplay_resume_tile(void);    /* one HMI request only after a camera release */
+int carplay_resume_camera(int mode);  /* consume once on an authorized layout */
 int carplay_drawable(void);
 void carplay_press(void);                              /* a finger has come down on the picture */
 void carplay_end(void);                                /* before the program ends: the unit's own size again */

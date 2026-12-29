@@ -107,3 +107,8 @@ Lysview Pure 0.2.15, modified 2026-12-29. Startup recovery, pending
 input ownership, presentation on layout changes and playback scheduling.
 Keep native 748x856 input and supported zero-copy video. Tested on a
 desktop and a simulator. Actual vehicle display and sound remain unverified.
+
+Lysview Pure 0.2.16, modified 2026-12-29. Retain verified static pages,
+match delayed camera and window notifications, and recheck EGL ownership
+after a window change. Native dimensions and input geometry are unchanged.
+Simulator and desktop tests only. Vehicle behavior remains unverified.

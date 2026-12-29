@@ -1,4 +1,4 @@
-"""Summarise local Pure 0.2.15 logs without exporting raw lines or coordinates."""
+"""Summarise local Pure 0.2.16 logs without exporting raw lines or coordinates."""
 import argparse
 import re
 from collections import Counter
@@ -39,7 +39,7 @@ MARKERS = (
     ("[video] exit with isolated decoder", "退出时仍有隔离资源"),
     ("[session] phone connected, audio route unobserved", "手机已连接，系统音频路由未知"),
     ("[session] requested fresh projection", "用户请求重建投屏，音频状态待确认"),
-    ("[session] retry decoder once", "重连后重试一次解码器"),
+    ("[session] retry decoder once", "恢复投屏时重试一次解码器"),
     ("[session] no fresh video", "画面未更新，已停止转发触摸"),
     ("[session] fresh video after quiet period", "已重新收到视频帧"),
     ("[view] previous layout revalidated", "原有布局经连续核实后恢复"),
@@ -61,7 +61,13 @@ MARKERS = (
     ("[car] vehicle UI released", "系统界面释放"),
     ("[view] camera released, requesting previous full view once", "倒车后申请恢复全屏"),
     ("[session] camera return granted", "倒车后收到全屏授权，等待原生帧"),
-    ("[session] camera return cancelled", "布局或系统优先级已变，撤销本次恢复"),
+    ("[session] camera returned directly", "倒车后直接交还全屏，等待原生帧"),
+    ("[session] waiting for paired full camera return", "收到过渡布局，继续等待全屏授权"),
+    ("[session] camera matched preceding full view", "倒车与前次全屏已关联"),
+    ("[session] camera return cancelled", "倒车恢复已取消或超时"),
+    ("[screen] EGL ownership changed during import", "图形环境切换中失去缓冲归属，停止绘制"),
+    ("[view] entering the event loop", "应用进入事件循环"),
+    ("[view] exit ", "应用事件循环已退出"),
     ("[session] waiting for video queue", "等待本次连接的视频队列"),
     ("[session] video queue ready", "视频队列已就绪"),
     ("[car] once more: missing key frame after return", "恢复后持续缺少关键帧，重试视频"),

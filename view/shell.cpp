@@ -1,6 +1,6 @@
 /* Upstream: https://github.com/Lystic317/lysviewv2.0/blob/3d4481ffd7759bb0c4a5098dffde387fb5875c3f/view/shell.cpp
  * aaayd/SPAppstore via SensusAuto and SensusMirror. See sls13n/sensus-sdk and sensus-capture.
- * Lysview Pure, modified 2026-12-29: Follow a foreground launch through one full-screen grant and the first native frame.
+ * Lysview Pure, modified 2026-12-29: Confirm the full-screen grant after startup or camera handback.
  * See SOURCES.md and NOTICE.txt for authors and licenses.
  */
 /* shell.cpp - the app's dealings with the unit's HMI: where on the screen it may draw, and when. Also what goes
@@ -130,7 +130,7 @@ public:
     entryWill = !changing && entry == REQUESTED;
     unfolding = !changing && last.layoutState == 2 && !parked && !nativeSeen &&
                 !cancelled && !grantPending && !carplay_wanted();
-    grantWill = grantPending && !changing;
+    grantWill = grantPending && (!changing || (cameraGrant && grantWill));
     /* No fallback for an initial or overlapping transition, or for an
      * unconfirmed grant. Only a known, unchanged surface can be rechecked. */
     mayRecheck = !changing && confirmed && allowed && surfaceMode() >= SURFACE_TILE &&
@@ -181,21 +181,28 @@ public:
      * Only the actual transition may consume a preview reconnect request. */
     if (requested && surfaceMode() == SURFACE_FULL && reconnectValid() && carplay_priority_clear())
       carplay_reconnect();
-    if (grantPending) {
+    if (grantPending && cameraGrant && !sameFull() && carplay_priority_clear() &&
+        GetTickCount() - grantAt < 3000 && carplay_link == LINK_PHONE &&
+        carplay_live == LIVE_NO && !screen_failed() && !video_blocked()) {
+      /* An intermediate hidden, partial or unpaired layout is not a
+       * full grant. Keep waiting without extending the original deadline. */
+      LOG("[session] waiting for paired full camera return");
+    } else if (grantPending) {
       grantPending = false;
       if (granted && GetTickCount() - grantAt < 3000 && sameFull() &&
           carplay_link == LINK_PHONE && carplay_priority_clear() && !video_blocked() && !screen_failed()) {
         if (cameraGrant) {
           LOG("[session] camera return granted");
           parked = false;
-          carplay_granted();  /* keep the prepared profile of this same connection */
+          carplay_granted(1);  /* keep the prepared profile of this same connection */
           set(Wanted, carplay_wanted());
         } else {
           LOG("[session] link return granted");
           startAgain();
         }
       } else {
-        LOG("[session] link return not granted");
+        if (cameraGrant) LOG("[session] camera return cancelled by incomplete grant");
+        else LOG("[session] link return not granted");
       }
     }
     watch();
@@ -219,6 +226,7 @@ public:
       set("pictureHeight", FULL_H);
       if (placedMode == SURFACE_FULL) {
         nativeSeen = true;
+        cancelled = false;  /* A previous cancellation ended only that link. */
         parked = false;
         LOG("[native] presented 748x856 at %d,%d", last.x, last.y);
       }
@@ -383,7 +391,8 @@ public:
     /* Clear the previous layout before carplay_surface samples the
      * first-draw counter. A late completion cannot enable new input. */
     if (shown && mode != placedMode && placedMode != SURFACE_OFF) screen_place(0, 0, 0, 0, 0);
-    bool retain = nativeSeen && (last.layoutState == 2 || mode == SURFACE_TILE);
+    bool retain = nativeSeen && (last.layoutState == 2 || mode == SURFACE_TILE ||
+                                 (grantPending && cameraGrant && GetTickCount() - grantAt < 3000));
     if (mode == SURFACE_OFF && last.layoutState == 2 && retain) parked = true;
     carplay_surface(mode, last.x, last.y, last.width, last.height, retain);
     unsigned shape = carplay_source();
@@ -563,7 +572,7 @@ private:
     parked = false;
     carplay_resize();
     if (carplay_link == LINK_READY) carplay_show(1); /* service came back before attachment */
-    else carplay_granted();
+    else carplay_granted(0);
     set(Wanted, carplay_wanted());
   }
 
@@ -573,9 +582,11 @@ private:
   void observeLink()
   {
     if (grantPending && (GetTickCount() - grantAt >= 3000 || carplay_live == LIVE_PAUSED ||
+                         (cameraGrant && !carplay_priority_clear()) ||
                          carplay_link != LINK_PHONE || video_blocked() || screen_failed())) {
       grantPending = grantWill = false;
-      LOG("[session] link return expired or interrupted");
+      if (cameraGrant) LOG("[session] camera return cancelled by timeout or interruption");
+      else LOG("[session] link return expired or interrupted");
     }
     if (!sysui || !nativeSeen) return;
     int link = carplay_link;
@@ -710,17 +721,24 @@ private:
     if (beat && beats++ % 20) return;
     recheckLayout();
     set(Wanted, carplay_wanted());
+    int mode = surfaceMode();
     if (sysui && allowed && confirmed && !changing && !grantPending && !returnNeeded &&
-        entry == IDLE && !reconnectPending && surfaceMode() == SURFACE_TILE &&
-        sameLayout(last, authorized) && carplay_resume_tile()) {
-      /* Park before asking. Neither a layout poll nor an unpaired Did
-       * can start a projection, even if it reports a full-sized area. */
-      carplay_park();
-      set(Wanted, 0);
+        entry == IDLE && !reconnectPending && !tilePending && !cancelled &&
+        sameLayout(last, authorized) && carplay_resume_camera(mode)) {
       if (!sameLayout(sysui->getWidgetAttribute(), authorized) || !carplay_priority_clear()) {
+        carplay_manual_full();
         LOG("[session] camera return cancelled by layout or priority");
         return;
       }
+      if (mode == SURFACE_FULL && sameFull()) {
+        LOG("[session] camera returned directly to authorized full view");
+        parked = false;
+        carplay_granted(1);
+        set(Wanted, carplay_wanted());
+        return;
+      }
+      if (mode != SURFACE_TILE) return;
+      set(Wanted, 0);
       cameraGrant = grantPending = true;
       grantWill = false;
       grantAt = GetTickCount();

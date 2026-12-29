@@ -1,4 +1,4 @@
-"""Inspect actual packets delivered by the 0.2.15 ARM application to mock OMX.
+"""Inspect actual packets delivered by the 0.2.16 ARM application to mock OMX.
 Simulated input and scheduling only. The mock codec does not validate real pixels.
 """
 from pathlib import Path
