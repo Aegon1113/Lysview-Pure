@@ -1,6 +1,6 @@
 /* Upstream: https://github.com/Lystic317/lysviewv2.0/blob/3d4481ffd7759bb0c4a5098dffde387fb5875c3f/view/screen.c
  * Rendering via aaayd/SensusAuto.
- * Lysview Pure, modified 2026-12-28: Validate graphics resources, track drawing and guard video buffer handoff.
+ * Lysview Pure, modified 2026-12-29: Isolate the native picture from Qt viewport, colour and sample masks.
  * See SOURCES.md and NOTICE.txt for authors and licenses.
  */
 /* screen.c - the iPhone's picture, two OpenGL ES 2 textures (brightness, and colour in pairs), drawn over Qt's own drawing.
@@ -15,10 +15,17 @@ enum {
   MAG = 0x2800, MIN = 0x2801, WRAP_S = 0x2802, WRAP_T = 0x2803, BLEND = 0x0BE2, DEPTH = 0x0B71, SCISSOR = 0x0C11, CULL = 0x0B44,
   STENCIL = 0x0B90, VIEWPORT = 0x0BA2, PROGRAM = 0x8B8D, ARRAY_BUFFER = 0x8892, ARRAY_BINDING = 0x8894, TEXTURE0 = 0x84C0,
   ACTIVE = 0x84E0, TEX_BINDING = 0x8069, ATTRIB_ENABLED = 0x8622, FRAGMENT = 0x8B30, VERTEX = 0x8B31, COMPILED = 0x8B81, LINKED = 0x8B82,
-  ALIGNMENT = 0x0CF5
+  ALIGNMENT = 0x0CF5, COLOR_MASK = 0x0C23, COVERAGE = 0x80A0, ALPHA_COVERAGE = 0x809E,
+  ATTRIB_SIZE = 0x8623, ATTRIB_STRIDE = 0x8624, ATTRIB_TYPE = 0x8625, ATTRIB_NORMALIZED = 0x886A,
+  ATTRIB_POINTER = 0x8645, ATTRIB_BUFFER = 0x889F, WINDOW_H = 1024,
+  GL_VER = 0x1F02, EXTENSIONS = 0x1F03, SAMPLER_BINDING = 0x8919, DISCARD = 0x8C89,
+  PACK_BUFFER = 0x88EB, UNPACK_BUFFER = 0x88EC, PACK_BINDING = 0x88ED, UNPACK_BINDING = 0x88EF,
+  PACK_LENGTH = 0x0D02, PACK_ROWS = 0x0D03, PACK_PIXELS = 0x0D04,
+  UNPACK_LENGTH = 0x0CF2, UNPACK_ROWS = 0x0CF3, UNPACK_PIXELS = 0x0CF4
 };
 
 #define GL(X) \
+  X(const char *, GetString, (unsigned)) \
   X(unsigned, CreateShader, (unsigned)) X(void, ShaderSource, (unsigned, int, const char *const *, const int *)) \
   X(void, CompileShader, (unsigned)) X(void, GetShaderiv, (unsigned, unsigned, int *)) X(void, GetShaderInfoLog, (unsigned, int, int *, char *)) \
   X(unsigned, CreateProgram, (void)) X(void, AttachShader, (unsigned, unsigned)) X(void, BindAttribLocation, (unsigned, unsigned, const char *)) \
@@ -29,6 +36,8 @@ enum {
   X(void, TexImage2D, (unsigned, int, int, int, int, int, unsigned, unsigned, const void *)) \
   X(void, TexSubImage2D, (unsigned, int, int, int, int, int, unsigned, unsigned, const void *)) \
   X(void, Viewport, (int, int, int, int)) X(void, GetIntegerv, (unsigned, int *)) X(unsigned char, IsEnabled, (unsigned)) \
+  X(void, GetBooleanv, (unsigned, unsigned char *)) X(void, ColorMask, (unsigned char, unsigned char, unsigned char, unsigned char)) \
+  X(void, GetVertexAttribPointerv, (unsigned, unsigned, void **)) \
   X(void, Enable, (unsigned)) X(void, Disable, (unsigned)) X(void, BindBuffer, (unsigned, unsigned)) \
   X(void, GetVertexAttribiv, (unsigned, unsigned, int *)) X(void, EnableVertexAttribArray, (unsigned)) X(void, DisableVertexAttribArray, (unsigned)) \
   X(void, VertexAttribPointer, (unsigned, int, unsigned, unsigned char, int, const void *)) X(void, DrawArrays, (unsigned, int, int)) \
@@ -39,17 +48,51 @@ enum {
 GL(X)
 #undef X
 
-static int px, py, pw, ph;
+static int px, py, pw, ph, ptile;
+static _Atomic u32 layout_epoch;
+static void direct_init(HANDLE gl);
 static lock placement;
 static int state;                                      /* 0 not set up, 1 ready, -1 it cannot be done */
 static unsigned program, texture[2];
+static int crop_location;
 static int tex_w, tex_h;
 static u32 texture_session;
 _Atomic unsigned screen_drawn;
+static _Atomic u32 presented_session;
 static _Atomic int failed;                            /* shared by the GUI, rendering and CarPlay threads */
+static _Atomic u32 direct_since, upload_wait;
+static void (*glBindSampler)(unsigned, unsigned);
+static void (*glVertexAttribDivisor)(unsigned, unsigned);
+static int es3, unpack_sub, pack_sub, pixel_buffers;
 
 int screen_failed(void) { return failed; }
 void screen_fail(void) { failed = 1; }
+
+/* A decoder restart can change the session without moving the surface.
+ * Never use the global draw count alone to authorize input. */
+int screen_presented(void)
+{
+  u32 session = presented_session;
+  return session && video_current(session) && !screen_failed() && presented_session == session;
+}
+
+/* A blocked import must expire even if it starves the decoder. A still
+ * image without an active reader never trips this deadline. */
+int screen_timed_out(void)
+{
+  u32 start = direct_since;
+  return start && GetTickCount() - start >= DIRECT_TIMEOUT_MS && start == direct_since;
+}
+
+/* After the reader actually returns, allow the first new upload a short
+ * grace period. No upload may renew the deadline of the previous lease. */
+int screen_recovering(void)
+{
+  u32 start = direct_since;
+  if (start && GetTickCount() - start >= DIRECT_SLOW_MS) return 1;
+  u32 wait = upload_wait;
+  return wait && GetTickCount() - wait < 1000;
+}
 
 static int gl_failed(const char *step)
 {
@@ -68,23 +111,33 @@ int screen_start(void)
 #define X(ret, name, args) if (!(gl##name = GetProcAddressW(dll, L"gl" L## #name))) { screen_fail(); LOGE("[screen] no gl%s", #name); return 0; }
   GL(X)
 #undef X
+  glBindSampler = GetProcAddressW(dll, L"glBindSampler");
+  glVertexAttribDivisor = GetProcAddressW(dll, L"glVertexAttribDivisor");
+  direct_init(dll);
   return 1;
 }
 
-void screen_place(int x, int y, int w, int h)
+void screen_place(int x, int y, int w, int h, int tile)
 {
   lock_in(&placement);
-  px = x; py = y; pw = w; ph = h;
+  if (px != x || py != y || pw != w || ph != h || ptile != tile) {
+    presented_session = 0;
+    layout_epoch++;
+    video_layout_changed(pw > 0 && ph > 0);
+  }
+  px = x; py = y; pw = w; ph = h; ptile = tile;
   lock_out(&placement);
 }
 
 static const char vertex_text[] =
-  "attribute highp vec2 p; varying highp vec2 v;"
-  "void main() { v = vec2(p.x * 0.5 + 0.5, 0.5 - p.y * 0.5); gl_Position = vec4(p, 0.0, 1.0); }";
+  "attribute highp vec2 p; uniform highp vec2 crop; varying highp vec2 v;"
+  "void main() { v = vec2((p.x * 0.5 + 0.5) * crop.x, 1.0 - (0.5 + p.y * 0.5) * crop.y); gl_Position = vec4(p, 0.0, 1.0); }";
 static const char fragment_text[] =                    /* BT.601, 16 to 235 */
-  "uniform sampler2D y; uniform sampler2D c; varying highp vec2 v;"
+  /* The last visible 4:2:0 sample is at (374 - 0.5) / 374. Clamp
+   * the linear chroma filter before the row padding on stride uploads. */
+  "uniform sampler2D y; uniform sampler2D c; uniform highp vec2 crop; varying highp vec2 v;"
   "void main() {"
-  "  mediump float l = (texture2D(y, v).r - 0.0627) * 1.1644; mediump vec2 d = texture2D(c, v).ra - 0.502;"
+  "  mediump float l = (texture2D(y, v).r - 0.0627) * 1.1644; mediump vec2 d = texture2D(c, vec2(min(v.x, crop.x * (747.0/748.0)), v.y)).ra - 0.502;"
   "  gl_FragColor = vec4(l + 1.596 * d.y, l - 0.3918 * d.x - 0.813 * d.y, l + 2.0172 * d.x, 1.0);"
   "}";
 
@@ -101,7 +154,7 @@ static unsigned shader(unsigned kind, const char *text)
   return ok ? s : 0;
 }
 
-static unsigned make(const char *fragment)
+static unsigned make(const char *fragment, int packed, int *where)
 {
   int ok = 0;
   unsigned v = shader(VERTEX, vertex_text), f = v ? shader(FRAGMENT, fragment) : 0;
@@ -117,17 +170,66 @@ static unsigned make(const char *fragment)
   glGetProgramiv(p, LINKED, &ok);
   if (!ok) { glDeleteProgram(p); LOGE("[screen] the shaders do not link"); return 0; }
   int y = glGetUniformLocation(p, "y"), c = glGetUniformLocation(p, "c");
-  if (y < 0 || c < 0) { glDeleteProgram(p); LOGE("[screen] missing shader uniform"); return 0; }
+  *where = glGetUniformLocation(p, "crop");
+  if (y < 0 || (!packed && c < 0) || *where < 0) { glDeleteProgram(p); LOGE("[screen] missing shader uniform"); return 0; }
   glUseProgram(p);
   glUniform1i(y, 0);
-  glUniform1i(c, 1);
+  if (!packed) glUniform1i(c, 1);
   return p;
 }
+
+/* Pixel addresses in this renderer are client memory. A row length, skip
+ * offset or PBO left by Qt changes their meaning, even for a single row.
+ * Only query extension state when the current context actually exposes it. */
+static int extension(const char *list, const char *name)
+{
+  while (list && *list) {
+    while (*list == ' ') list++;
+    const char *p = name;
+    while (*p && *list == *p) { list++; p++; }
+    if (!*p && (!*list || *list == ' ')) return 1;
+    while (*list && *list != ' ') list++;
+  }
+  return 0;
+}
+static void pixel_caps(void)
+{
+  const char *v = glGetString(GL_VER), *prefix = "OpenGL ES ";
+  while (v && *prefix && *prefix == *v) { prefix++; v++; }
+  es3 = v && !*prefix && *v >= '3' && *v <= '9';
+  const char *ext = es3 ? 0 : glGetString(EXTENSIONS);
+  unpack_sub = es3 || extension(ext, "GL_EXT_unpack_subimage");
+  pack_sub = es3 || extension(ext, "GL_NV_pack_subimage");
+  pixel_buffers = es3 || extension(ext, "GL_NV_pixel_buffer_object");
+}
+typedef struct { int length, rows, pixels, buffer; } pixel_store;
+static void client_pixels(pixel_store *old, int read)
+{
+  if (pixel_buffers) glGetIntegerv(read ? PACK_BINDING : UNPACK_BINDING, &old->buffer);
+  if (read ? pack_sub : unpack_sub) {
+    glGetIntegerv(read ? PACK_LENGTH : UNPACK_LENGTH, &old->length);
+    glGetIntegerv(read ? PACK_ROWS : UNPACK_ROWS, &old->rows);
+    glGetIntegerv(read ? PACK_PIXELS : UNPACK_PIXELS, &old->pixels);
+  }
+  if (old->buffer) glBindBuffer(read ? PACK_BUFFER : UNPACK_BUFFER, 0);
+  if (old->length) glPixelStorei(read ? PACK_LENGTH : UNPACK_LENGTH, 0);
+  if (old->rows) glPixelStorei(read ? PACK_ROWS : UNPACK_ROWS, 0);
+  if (old->pixels) glPixelStorei(read ? PACK_PIXELS : UNPACK_PIXELS, 0);
+}
+static void restore_pixels(const pixel_store *old, int read)
+{
+  if (old->length) glPixelStorei(read ? PACK_LENGTH : UNPACK_LENGTH, old->length);
+  if (old->rows) glPixelStorei(read ? PACK_ROWS : UNPACK_ROWS, old->rows);
+  if (old->pixels) glPixelStorei(read ? PACK_PIXELS : UNPACK_PIXELS, old->pixels);
+  if (old->buffer) glBindBuffer(read ? PACK_BUFFER : UNPACK_BUFFER, (unsigned)old->buffer);
+}
+
+#include "direct.h"
 
 static int set_up(void)
 {
   texture[0] = texture[1] = 0;
-  if (!(program = make(fragment_text))) return -1;
+  if (!(program = make(fragment_text, 0, &crop_location))) return -1;
   glGenTextures(2, texture);
   if (!texture[0] || !texture[1]) { LOGE("[screen] no textures"); return -1; }
   for (int i = 0; i < 2; i++) {
@@ -142,22 +244,66 @@ static int set_up(void)
   return 1;
 }
 
-void screen_draw(void)
+static void draw_frame(int *leased)
 {
   static const float corners[] = { -1, -1, 1, -1, -1, 1, 1, 1 };
-  static const unsigned switches[] = { BLEND, DEPTH, SCISSOR, CULL, STENCIL };
-  static u32 told, slow;
-  int fresh = 0, x, y, w, h, cw = 0, ch = 0, view[4], prog, buffer, unit, bound, bound1, attrib, align;
-  unsigned char on[5];
+  static const unsigned switches[] = { BLEND, DEPTH, SCISSOR, CULL, STENCIL, COVERAGE, ALPHA_COVERAGE, DISCARD };
+  enum { NUM_SWITCHES = sizeof switches / sizeof switches[0] };
+  static u32 told, slow, announced_session;
+  /* video_take consumes the producer's fresh flag even on a cancelled
+   * render. Track upload and presentation separately on this thread.
+   * No decoder pointer or buffer lease survives a draw here. */
+  static u32 pending, pending_epoch, needs_upload;
+  static int frame_x, frame_y, frame_w, frame_h, frame_tile;
+  int fresh = 0, x, y, w, h, cw = 0, ch = 0, view[4], prog, buffer, unit, bound, bound1, attrib;
+  int align = 0, sampler0 = 0, sampler1 = 0, divisor = 0;
+  pixel_store unpack = {0};
+  unsigned char on[NUM_SWITCHES], mask[4] = { 1, 1, 1, 1 };
+  int components, type, normalized, step, source;
+  void *pointer = 0;
   const u8 *uv = 0;
   lock_in(&placement);
   x = px; y = py; w = pw; h = ph;
+  int tile = ptile;
+  u32 epoch = layout_epoch;
   lock_out(&placement);
   if (screen_failed() || w <= 0 || h <= 0 || !carplay_drawable()) return;
   u32 session = 0;
-  const u8 *luma = video_take(&uv, &cw, &ch, &fresh, &session);
-  if (!luma || cw != w || ch != h) return;
+  int stride = 0, rows = 0;
+  /* The UI can replace the surface while ownership is checked. Use
+   * screen_place's lock order (placement then video) to preserve the
+   * first fresh frame for the new surface. Never hold it over GL. */
+  lock_in(&placement);
+  if (epoch != layout_epoch) { lock_out(&placement); return; }
+  const u8 *luma = video_take(&uv, &cw, &ch, &fresh, &session, &stride, &rows);
+  lock_out(&placement);
+  *leased = stride != 0;
+  if (fresh && luma && session) {
+    pending = session;
+    pending_epoch = epoch;
+    needs_upload = stride ? 0 : session;
+    frame_x = x; frame_y = y; frame_w = w; frame_h = h; frame_tile = tile;
+  } else if (luma && session) {
+    /* An interrupted draw can resume on the same surface only. Returning
+     * to the same rectangle after hiding it still needs a fresh frame. */
+    if (pending_epoch != epoch ||
+        frame_x != x || frame_y != y || frame_w != w || frame_h != h || frame_tile != tile) return;
+  }
   u32 t = GetTickCount();
+  if (stride) direct_since = t ? t : ~0u;
+  /* Presentation uses visible SPS dimensions, excluding codec padding.
+   * Only a home tile is allowed to scale or crop a native source. */
+  if (!luma || !native_frame(cw, ch) || cw != carplay_w || ch != carplay_h ||
+      (!tile && (w != cw || h != ch))) return;
+  /* Width first, bottom-aligned video crop. Never draw over an OEM banner. */
+  int visible = ch;
+  if (tile) {
+    if (h*cw < w*ch) visible = h*cw/w;
+    else if (h*cw > w*ch) { int fit = w*ch/cw; y += h-fit; h = fit; }
+    if (visible <= 0 || h <= 0) return;
+  }
+  int imported = 0, submitted = 0;
+  int tw = stride ? stride : cw;
 
   /* Qt used this context before our callback. Do not claim a prior Qt error. */
   (void)glGetError();
@@ -165,60 +311,102 @@ void screen_draw(void)
   glGetIntegerv(PROGRAM, &prog);
   glGetIntegerv(ARRAY_BINDING, &buffer);
   glGetIntegerv(ACTIVE, &unit);
-  glGetIntegerv(ALIGNMENT, &align);
-  if (gl_failed("read state")) return;
-  glActiveTexture(TEXTURE0 + 1);
-  glGetIntegerv(TEX_BINDING, &bound1);
-  glActiveTexture(TEXTURE0);
-  glGetIntegerv(TEX_BINDING, &bound);
+  glGetBooleanv(COLOR_MASK, mask);
   glGetVertexAttribiv(0, ATTRIB_ENABLED, &attrib);
-  if (gl_failed("save state")) { glActiveTexture((unsigned)unit); return; }
-  for (int i = 0; i < 5; i++) if ((on[i] = glIsEnabled(switches[i]))) glDisable(switches[i]);
-
-  /* Qt may recreate the GL context while a native camera view is active.
-   * Never use names from the previous context without validation. */
-  if (state > 0 && texture_session != session &&
+  glGetVertexAttribiv(0, ATTRIB_SIZE, &components);
+  glGetVertexAttribiv(0, ATTRIB_TYPE, &type);
+  glGetVertexAttribiv(0, ATTRIB_NORMALIZED, &normalized);
+  glGetVertexAttribiv(0, ATTRIB_STRIDE, &step);
+  glGetVertexAttribiv(0, ATTRIB_BUFFER, &source);
+  glGetVertexAttribPointerv(0, ATTRIB_POINTER, &pointer);
+  if (gl_failed("read state")) return;
+  /* Caps, uniform locations and texture allocation all belong to the
+   * current GL context. Recheck after camera or window recreation. */
+  if (state > 0 &&
       (!glIsProgram(program) || !glIsTexture(texture[0]) || !glIsTexture(texture[1]))) {
-    state = tex_w = tex_h = 0;
+    state = tex_w = tex_h = 0; direct.shader = direct.checked = 0;
+    direct.ambiguous = 0;
     LOG("[screen] rebuilding graphics resources after handoff");
   }
   int first = !state;
+  if (first) pixel_caps();
+  if (es3 && glVertexAttribDivisor) glGetVertexAttribiv(0, 0x88FE, &divisor);
+  int switch_count = NUM_SWITCHES - !es3;
+  glActiveTexture(TEXTURE0 + 1);
+  glGetIntegerv(TEX_BINDING, &bound1);
+  if (es3 && glBindSampler) glGetIntegerv(SAMPLER_BINDING, &sampler1);
+  glActiveTexture(TEXTURE0);
+  glGetIntegerv(TEX_BINDING, &bound);
+  if (es3 && glBindSampler) glGetIntegerv(SAMPLER_BINDING, &sampler0);
+  if (gl_failed("save state")) { glActiveTexture((unsigned)unit); return; }
+  if (sampler0) glBindSampler(0, 0);
+  if (sampler1) glBindSampler(1, 0);
+  if (divisor) glVertexAttribDivisor(0, 0);
+  /* Replace all colour channels and samples inside the assigned rectangle.
+   * A partial Qt mask can leave old digits visible over a new playback bar. */
+  for (int i = 0; i < switch_count; i++) if ((on[i] = glIsEnabled(switches[i]))) glDisable(switches[i]);
+  int masked = !(mask[0] && mask[1] && mask[2] && mask[3]);
+  if (masked) glColorMask(1, 1, 1, 1);
+
   if (first) state = set_up();
   if (state < 0) screen_fail();
-  if (state > 0 && video_current(session) && carplay_drawable()) {
-    glUseProgram(program);
-    glPixelStorei(ALIGNMENT, 1);
-    {
-      int news = cw != tex_w || ch != tex_h;
+  if (state > 0 && epoch == layout_epoch && video_current(session) && carplay_drawable()) {
+    imported = stride && direct_open(luma, cw, ch, rows, session);
+    if (screen_failed()) goto restore;
+    if (!imported) {
+      glUseProgram(program);
+      int news = tw != tex_w || ch != tex_h || session != texture_session;
+      int upload = stride || needs_upload == session;
+      if (news || upload) {
+        client_pixels(&unpack, 0);
+        glGetIntegerv(ALIGNMENT, &align);
+        if (align != 1) glPixelStorei(ALIGNMENT, 1);
+        if (gl_failed("prepare upload")) goto restore;
+      }
       glActiveTexture(TEXTURE0 + 1);
       glBindTexture(TEXTURE_2D, texture[1]);
-      if (news) glTexImage2D(TEXTURE_2D, 0, LUMINANCE_ALPHA, cw / 2, ch / 2, 0, LUMINANCE_ALPHA, UNSIGNED_BYTE, uv);
-      else if (fresh) glTexSubImage2D(TEXTURE_2D, 0, 0, 0, cw / 2, ch / 2, LUMINANCE_ALPHA, UNSIGNED_BYTE, uv);
+      if (news) glTexImage2D(TEXTURE_2D, 0, LUMINANCE_ALPHA, tw / 2, ch / 2, 0, LUMINANCE_ALPHA, UNSIGNED_BYTE, uv);
+      else if (upload) glTexSubImage2D(TEXTURE_2D, 0, 0, 0, tw / 2, ch / 2, LUMINANCE_ALPHA, UNSIGNED_BYTE, uv);
       glActiveTexture(TEXTURE0);
       glBindTexture(TEXTURE_2D, texture[0]);
-      if (news) glTexImage2D(TEXTURE_2D, 0, LUMINANCE, cw, ch, 0, LUMINANCE, UNSIGNED_BYTE, luma);
-      else if (fresh) glTexSubImage2D(TEXTURE_2D, 0, 0, 0, cw, ch, LUMINANCE, UNSIGNED_BYTE, luma);
+      if (news) glTexImage2D(TEXTURE_2D, 0, LUMINANCE, tw, ch, 0, LUMINANCE, UNSIGNED_BYTE, luma);
+      else if (upload) glTexSubImage2D(TEXTURE_2D, 0, 0, 0, tw, ch, LUMINANCE, UNSIGNED_BYTE, luma);
       if (gl_failed("upload")) goto restore;
-      if (news) { tex_w = cw; tex_h = ch; LOG("[screen] textures of %dx%d", cw, ch); }
+      needs_upload = 0;
+      texture_session = session;
+      if (news) { tex_w = tw; tex_h = ch; LOG("[screen] textures of %dx%d", tw, ch); }
     }
-    texture_session = session;
-    glViewport(x, view[3] - y - h, w, h);            /* OpenGL counts from the bottom */
+    const float crop[] = { imported ? 1.f : (float)cw / (float)tw, (float)visible / (float)ch };
+    glUniform2fv(imported ? direct.crop : crop_location, 1, crop);
+    /* main.cpp fixes this window at 768 x 1024. Qt's last viewport may be
+     * only a subpass; its height is not the height of the window. */
+    glViewport(x, WINDOW_H - y - h, w, h);
     glBindBuffer(ARRAY_BUFFER, 0);
     glEnableVertexAttribArray(0);
     glVertexAttribPointer(0, 2, FLOAT, 0, 0, corners);
     if (gl_failed("prepare draw")) goto restore;
-    if (carplay_drawable() && video_current(session)) {
+    if (epoch == layout_epoch && carplay_drawable() && video_current(session)) {
       glDrawArrays(TRIANGLE_STRIP, 0, 4);
       if (gl_failed("draw")) goto restore;
-      if (fresh) screen_drawn++;
-      if (first) LOG("[screen] first picture drawn at %d,%d %dx%d, window %dx%d", x, y, w, h, view[2], view[3]);
+      submitted = 1;
     }
   }
 
 restore:
+  /* VertexAttribPointer captures its own array buffer, which can differ
+   * from the final Qt array binding. Restore both before leaving Qt. */
+  if (components && type) {
+    glBindBuffer(ARRAY_BUFFER, (unsigned)source);
+    glVertexAttribPointer(0, components, (unsigned)type, (unsigned char)normalized, step, pointer);
+  }
   if (!attrib) glDisableVertexAttribArray(0);
-  for (int i = 0; i < 5; i++) if (on[i]) glEnable(switches[i]);
-  glPixelStorei(ALIGNMENT, align);
+  if (divisor) glVertexAttribDivisor(0, (unsigned)divisor);
+  if (masked) glColorMask(mask[0], mask[1], mask[2], mask[3]);
+  for (int i = 0; i < switch_count; i++) if (on[i]) glEnable(switches[i]);
+  if (align > 1) glPixelStorei(ALIGNMENT, align);
+  restore_pixels(&unpack, 0);
+  if (sampler0) glBindSampler(0, (unsigned)sampler0);
+  if (sampler1) glBindSampler(1, (unsigned)sampler1);
   glActiveTexture(TEXTURE0 + 1);
   glBindTexture(TEXTURE_2D, (unsigned)bound1);
   glActiveTexture(TEXTURE0);
@@ -228,11 +416,57 @@ restore:
   glUseProgram((unsigned)prog);
   glViewport(view[0], view[1], view[2], view[3]);
   if (!screen_failed()) gl_failed("restore state");
+  /* Restore Qt's state while the draw is in flight. The lease, timeout
+   * and display checks cover both this work and the completion barrier. */
+  if (imported) {
+    direct_close();
+    if (GetTickCount() - t > 30) {
+      if (++direct.slow >= 5) { supported = 0; LOG("[screen] slow direct rendering, reverting to upload"); }
+    } else direct.slow = 0;
+  }
+  if (stride && GetTickCount() - t >= DIRECT_SLOW_MS) pending = 0;
   if (screen_failed()) {
     if (program) glDeleteProgram(program);
     glDeleteTextures(2, texture);
+  } else if (submitted && epoch == layout_epoch && video_current(session) && carplay_drawable() &&
+             (!stride || GetTickCount() - t < DIRECT_SLOW_MS)) {
+    /* A camera takeover or unplug may have happened inside glFinish.
+     * Only a fresh frame from the active view may enable touch again. */
+    int announce = 0;
+    lock_in(&placement);
+    if (epoch == layout_epoch && pending == session && pending_epoch == epoch &&
+        video_current(session) && !screen_failed()) {
+      pending = 0;
+      screen_drawn++;
+      presented_session = session;
+      announce = announced_session != session;
+      announced_session = session;
+      upload_wait = 0;
+    }
+    lock_out(&placement);
+    if (announce) LOG("[screen] first picture drawn at %d,%d %dx%d, window %dx%d", x, y, w, h, view[2], view[3]);
   }
   t = GetTickCount() - t;
   if (t > 25) slow++;
   if (++told == 600) { LOGD("[screen] of 600 pictures %u took more than 25 ms to hand to OpenGL", slow); told = slow = 0; }
+}
+
+
+void screen_draw(void)
+{
+  int leased = 0;
+  draw_frame(&leased);
+  /* If destruction failed, quarantine the reader. The decoder timeout
+   * then retains the pool instead of releasing memory still bound by EGL. */
+  if (leased) {
+    u32 start = direct_since;
+    u32 now = GetTickCount();
+    if (!direct.image && start && now - start >= DIRECT_SLOW_MS) {
+      supported = 0;
+      upload_wait = now ? now : ~0u;
+      LOG("[screen] slow direct rendering, switching to upload after GPU completion");
+    }
+    direct_since = 0;
+    if (!direct.image) video_done();
+  }
 }

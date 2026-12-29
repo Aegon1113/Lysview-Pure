@@ -18,7 +18,7 @@ typedef struct {
   const u8 *sps; u32 sps_bytes;                        /* without the start code */
   const u8 *pps; u32 pps_bytes;
 } h264_info;
-typedef struct { int profile, constraints, level, width, height, ref_frames, progressive; } h264_sps;
+typedef struct { int profile, constraints, level, width, height, ref_frames, progressive, coded_w, coded_h, left, top; } h264_sps;
 void h264_look(h264_info *i, const u8 *p, u32 n);
 int h264_read_sps(h264_sps *s, const u8 *p, u32 n);    /* 1: understood */
 #ifdef __cplusplus

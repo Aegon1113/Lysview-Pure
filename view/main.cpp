@@ -56,8 +56,12 @@ extern "C" int ihu_main(void)
 
   /* Qt objects live for the whole process: allocated generously, never freed */
   qInstallMessageHandler(on_qt_message);
-  new (ihu_alloc(1024)) QGuiApplication(args.argc, args.argv, 0x050100);
-  QQuickView *view = new (ihu_alloc(1024)) QQuickView(0);
+  void *appMemory = ihu_alloc(1024);
+  if (!appMemory) { LOGE("[view] no application storage"); log_sync(); return 9; }
+  new (appMemory) QGuiApplication(args.argc, args.argv, 0x050100);
+  void *viewMemory = ihu_alloc(1024);
+  if (!viewMemory) { LOGE("[view] no window storage"); log_sync(); return 9; }
+  QQuickView *view = new (viewMemory) QQuickView(0);
   LOG("[view] Qt is up");
   view->setResizeMode(QQuickView::SizeRootObjectToView);
   {                                                        /* the whole screen, see-through, as the unit composes apps */
@@ -70,8 +74,10 @@ extern "C" int ihu_main(void)
   }
 
   ViewShell *shell = shell_start(view);
+  if (!shell) { LOGE("[view] no shell storage"); log_sync(); return 9; }
   view->setSource(QUrl::fromLocalFile(qs(path)));
-  if (view->rootObject()) carplay_start();
+  if (!view->rootObject()) { LOGE("[view] missing QML root"); log_sync(); return 10; }
+  carplay_start();
   shell_qml_loaded(shell);
   LOG("[view] entering the event loop");
   int rc = QGuiApplication::exec();

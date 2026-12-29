@@ -1,6 +1,6 @@
 /* Upstream: https://github.com/Lystic317/lysviewv2.0/blob/3d4481ffd7759bb0c4a5098dffde387fb5875c3f/view/h264.c
  * H.264 parsing via aaayd/SensusMirror.
- * Lysview Pure, modified 2026-12-28: Source attribution only.
+ * Lysview Pure, modified 2026-12-28: Keep coded size and crop origin separate from display pixels.
  * See SOURCES.md and NOTICE.txt for authors and licenses.
  */
 #include "h264.h"
@@ -83,6 +83,8 @@ int h264_read_sps(h264_sps *s, const u8 *p, u32 n)
   if (bit(&r)) { l = ue(&r); rt = ue(&r); t = ue(&r); b = ue(&r); }
   if (r.over || w > 256 || h > 256 || l > 4096 || rt > 4096 || t > 4096 || b > 4096) return 0;
   u32 cx = chroma == 1 || chroma == 2 ? 2 : 1, cy = (chroma == 1 ? 2 : 1) * (s->progressive ? 1u : 2u);
+  s->coded_w = (int)(w * 16); s->coded_h = (int)(h * 16);
+  s->left = (int)(cx * l); s->top = (int)(cy * t);
   s->width = (int)(w * 16) - (int)(cx * (l + rt)); s->height = (int)(h * 16) - (int)(cy * (t + b));
   return s->width > 0 && s->height > 0;
 }

@@ -1,5 +1,7 @@
 """app.conf, and the ManifestFile.ini made from it. From SPAppstore, by aaayd: see LICENSE.md."""
 
+# Lysview Pure, modified 2026-12-28: emit a Release manifest with CRLF.
+import codecs
 import os
 
 NAME_LANGS = ("ARABIC BULGARIAN CHINESE_SIMPLIFIED CHINESE_TRADITIONAL CHINESE_MANDARIN CZECH DANISH DUTCH ENG_AU ENG_UK "
@@ -23,9 +25,7 @@ def read_conf(path):
 
 
 def write_manifest(c, out):
-    """ManifestFile.ini from the settings c, in the layout of a package that is known to start on a unit:
-    UTF-16 with a byte-order mark, plain line feeds, this key order, AppStatus "Debug".
-    (The first car test showed a tile that would not open with the earlier layout.)"""
+    """Write the Release manifest as UTF-16LE with BOM and CRLF, preserving key order."""
     name, exe = c["ApplicationName"], c["ViewProcess"]
     L = ["[Common]",
          "FormatVersion           = 4",
@@ -51,6 +51,7 @@ def write_manifest(c, out):
     for lang in TTS_LANGS:
         L += ["[TTSName%s]" % lang, 'ApplicationNameTTS     = "%s"' % name]
     project = os.path.splitext(exe)[0]
-    L += ["", "[Framework]", 'BuildVersion = "v%s"' % c["VersionName"], 'IhuGenerations = "ALL"', 'AppStatus   = "Debug"',
+    L += ["", "[Framework]", 'BuildVersion = "v%s"' % c["VersionName"], 'IhuGenerations = "ALL"', 'AppStatus   = "Release"',
           'AppIcon     = "tile_icon.png"', 'ProjectApplicationName = "%s"' % project, 'ProjectName = "%s"' % project, ""]
-    open(out, "wb").write("\n".join(L).encode("utf-16"))
+    with open(out, "wb") as stream:
+        stream.write(codecs.BOM_UTF16_LE + "\r\n".join(L).encode("utf-16-le"))

@@ -59,3 +59,51 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+Lysview Pure 0.2.6, modified 2026-12-28. Live home preview and optional EGL
+decoder-buffer rendering. Based on Pure 0.2.5. Reference projects by nis057489:
+CarPlay Full (81d508be6bb0748cdb5a423283f75166843d1a45)
+https://github.com/nis057489/Sensus_Fullscreen_Carplay
+CarPlay Core (cfc112a080e8433a178b9aaf8fbda6e5094c952a)
+https://github.com/nis057489/Sensus-CarPlay-Core
+EGL native pixmap ABI, NV12 shader logic, decoder lending and bottom crop
+adapted from core/shared.c, core/screen.c and core/video.c under GPL v2.
+No hardware performance or vehicle validation has been performed for Pure.
+
+Lysview Pure 0.2.7, modified 2026-12-28. Use the granted full viewport for
+display and input, wait for a rendered frame, handle temporary camera layout
+changes, and distinguish a transient stream flag from loss of the phone.
+
+Lysview Pure 0.2.8. Require the visible 748 x 856 source and a matching
+full-screen grant for interactive video. Short feeds are never stretched.
+
+Lysview Pure 0.2.9. Changes to application-owned projection lifecycle, input
+gating, layout verification, decoder shutdown and manual reconnect. Player
+and audio routes on an actual head unit have not been tested.
+
+Lysview Pure 0.2.10. A bounded release worker isolates one stalled or
+failed idle decoder. Recovery requires a separate driver handle and pool.
+No physical head unit, loudspeaker, microphone or phone was tested.
+
+Lysview Pure 0.2.11. Bound reconnect attempts to confirmed sessions and
+screen grants. Track decoder ownership during disconnect and shutdown.
+The simulated device cannot confirm hardware resources or audio routing.
+
+Lysview Pure 0.2.12. Resume only after a confirmed camera handback.
+Bound late GPU reader recovery and suppress input until fresh video.
+Audio remains under the factory system's control and needs physical testing.
+
+Lysview Pure 0.2.13. A foreground launch opens the native waiting view.
+Keep the request through a phone attachment while awaiting the layout.
+Isolate video drawing from Qt's previous viewport and graphics state.
+No physical CarPlay display or sound output was tested.
+
+Lysview Pure 0.2.14. Wait for a corrected native source on a previously
+attached phone and allow one bounded foreground projection refresh.
+The receiver can keep its original resolution throughout the USB session.
+Validated with a simulated receiver only.
+
+Lysview Pure 0.2.15, modified 2026-12-29. Startup recovery, pending
+input ownership, presentation on layout changes and playback scheduling.
+Keep native 748x856 input and supported zero-copy video. Tested on a
+desktop and a simulator. Actual vehicle display and sound remain unverified.

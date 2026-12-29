@@ -102,8 +102,9 @@ def out_of_memory():
 def release_failed():
     connected(); live()
     Car.menu(0); advance(300); Car.menu(6); advance(2400)
-    check("failed release prevents automatic reopening", Decoder.trouble and Decoder.opens == 1 and
-          len(Car.says) == 1 and not Decoder.freed and props["live"] == 3, (Decoder.opens, Car.says, props))
+    check("single-handle provider rejects replacement without a retry loop", Decoder.trouble and Decoder.opens == 1 and
+          Decoder.denied == 1 and Decoder.retained_count()==10 and Decoder.check_retained() and not Decoder.freed and props["live"] == -4 and props["videoLocked"] == 1,
+          (Decoder.opens, Car.says, props))
 
 def hold_copy():
     connected(); live(); Decoder.stall = True
@@ -153,9 +154,13 @@ def repeat_resume():
 
 def idle_timeout():
     connected(); live(); Decoder.stall = True
-    Car.menu(0); advance(130); Car.menu(6); advance(4000)
-    check("timed out drain stays transparent without freeing live driver memory", props["live"] == 3 and
+    Car.menu(0); advance(130); Car.menu(6); advance(2200)
+    check("never reclaim before late idle confirmation", props["live"] == 3 and
           Decoder.opens == 1 and not Decoder.released and len(Car.says) == 1, (props, Car.says))
+    Decoder.stall = False
+    check("a matching late confirmation drains before reopening", until(lambda: props["pictureHeight"]==856,4000)
+          and Decoder.freed==1 and Decoder.opens==2 and not Decoder.repeated and not props["videoLocked"]
+          and "late shutdown confirmation" in the_log())
 
 def split_config():
     connected(); live()

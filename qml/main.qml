@@ -1,5 +1,5 @@
 // Upstream: https://github.com/Lystic317/lysviewv2.0/blob/3d4481ffd7759bb0c4a5098dffde387fb5875c3f/qml/main.qml
-// Lysview Pure, modified 2026-12-28: Replace dashboard tiles with the wired CarPlay flow, failure states and local clock.
+// Lysview Pure, modified 2026-12-29: Show the automatic CarPlay wait state and reserve actions for cancellation and recovery.
 // See SOURCES.md and NOTICE.txt for authors and licenses.
 import QtQuick 2.0
 import "Theme.js" as T
@@ -17,16 +17,35 @@ Item {
     property int size: 0
     property int live: 0
     property int videoLocked: 0
-    onVideoLockedChanged: if (videoLocked) waiting = false
+    property int sessionWanted: 0
+    // The shell owns automatic entry. Rebinding this page must never start a second projection.
+    property int autoWaiting: 0
+    property int refreshState: 0
+    property int sourceWidth: 0
+    property int sourceHeight: 0
     property int pictureHeight: 0
     property bool full: layoutState === 4
-    property bool showing: full && live === 2
-    property bool waiting: false
+    property bool validArea: safeWidth > 0 && safeHeight > 0 && safeX >= 0 && safeY >= 0 &&
+                             safeX + safeWidth <= width && safeY + safeHeight <= height &&
+                             freeY >= safeY && freeY < safeY + safeHeight
+    // During a layout handoff the shell reports LIVE_PAUSED, even when
+    // the window already has the final dimensions.
+    property bool fullGranted: full && live !== 3 && validArea && freeY === safeY && safeWidth === 748 && safeHeight === 856
+    // A requested size is only a preference. Use the visible decoded source and a presented frame.
+    property bool nativeSource: sourceWidth === 748 && sourceHeight === 856
+    property bool activeRequest: sessionWanted === 1 && live >= 0 && live < 3 && !videoLocked
+    property bool frameReady: activeRequest && live === 2 && car === 2 && nativeSource && pictureHeight === 856
+    property bool preview: layoutState === 3 && validArea && frameReady
+    property bool showing: preview || (fullGranted && frameReady)
+    property bool entering: autoWaiting === 1 && !sessionWanted && car >= 0 && live >= 0 && live < 3 && !videoLocked
+    property bool canPrepare: !entering && layoutState === 3 && validArea && car === 1 && live === 0 &&
+                              !sessionWanted && !videoLocked
+    property bool waiting: activeRequest && car === 1
+    property bool connecting: activeRequest && car === 2 && !showing
+    property bool otherSource: connecting && sourceWidth > 0 && sourceHeight > 0 && !nativeSource
+    property bool stale: live === -5 && sessionWanted === 1 && car === 2 && !videoLocked
     signal fullScreenAsked()
     signal command(int what, int value)
-
-    onFullChanged: if (!full) { waiting = false; command(2, 0) }
-    onCarChanged: if (car !== 1) waiting = false
 
     // 06:00 inclusive to 16:00 exclusive in the unit's local time.
     // Align the next tick to the wall clock, not the instant the page opened.
@@ -46,12 +65,18 @@ Item {
         if (car === -2) return "车机版本不兼容"
         if (car === -1) return "无法启用投屏"
         if (videoLocked) return "视频已停用"
+        if (car === 0) return "等待 CarPlay 连接"
+        if (stale) return "画面未更新"
         if (live === -4) return "视频暂时不可用"
         if (live === -3) return "未收到画面"
         if (live === -2) return "车机未响应"
         if (live === -1) return "无法获取画面"
-        if (live === 1) return "正在连接"
-        if (waiting) return "等待 iPhone"
+        if (full && !fullGranted) return "等待全屏区域"
+        if (connecting && refreshState === 1) return "正在重新获取画面"
+        if (connecting && refreshState > 1) return "等待重新连接"
+        if (otherSource) return "等待全屏信号"
+        if (connecting || (entering && car === 2)) return "正在连接 CarPlay"
+        if (waiting || entering) return "等待 CarPlay 连接"
         return "CarPlay"
     }
     property string detail: {
@@ -59,22 +84,38 @@ Item {
         if (car === -2) return "当前软件版本不支持全屏投屏。"
         if (car === -1) return "请检查车机状态后重试。"
         if (videoLocked) return "请退出应用后重试。"
-        if (car === 0) return "正在识别车机…"
-        if (live === -3) return "请重新连接 iPhone 后重试。"
+        if (car === 0) return "正在识别车机，请稍候。"
+        if (stale) return "收到新画面后会自动恢复，也可重新连接投屏。"
+        if (live === -3) return "请确认 iPhone 上已启用 CarPlay，然后重试。"
         if (live < 0) return "请稍后重试。"
-        if (live === 1) return "正在等待 iPhone 画面…"
-        if (waiting) return "请用 USB 线连接 iPhone，连接后自动投屏。"
-        if (car === 1) return full ? "请先开启 CarPlay，再用 USB 线连接 iPhone。" : "进入全屏后，\n用 USB 线连接 iPhone。"
-        return !full || size === 2 ? "iPhone 已连接" : "iPhone 已连接。若画面较小，请重新插拔。"
+        if (full && !fullGranted) return "等待车机提供 748×856 显示区域。"
+        if (connecting && refreshState === 1) return "请保持 USB 连接，等待原生 748×856。"
+        if (connecting && refreshState > 1) {
+            var reason = refreshState === 2 ? "未收到有效的视频信号。" :
+                         refreshState === 3 ? "未收到可用的全屏首帧。" :
+                         refreshState === 4 ? "本次投屏已暂停。" : "车机未响应投屏请求。"
+            return reason + "\n请断开 USB 线，看到连接提示后再插入。"
+        }
+        if (otherSource && live === 0) return "当前信号为 " + sourceWidth + "×" + sourceHeight + "。请断开 USB 线，\n看到连接提示后再插入。"
+        if (otherSource) return "当前 " + sourceWidth + "×" + sourceHeight + "，等待原生 748×856。"
+        if (entering) return full ? "请稍候，连接后自动进入。" : "正在打开全屏，请稍候。"
+        if (waiting && size !== 2) return "请稍候，看到连接提示后再接入 iPhone。"
+        if (waiting) return "请用 USB 线接入 iPhone，随后自动进入。"
+        if (connecting) return nativeSource ? "已连接，等待首帧显示。" : "正在等待 iPhone 响应。"
+        if (!full) return car === 1 ? "打开全屏后，\n用 USB 线连接 iPhone。" : "iPhone 已连接。"
+        return "自动连接已暂停。"
     }
     property string actionLabel: {
         if (car < 0) return "暂不可用"
         if (videoLocked) return "已停用"
         if (car === 0) return "识别中…"
+        if (entering) return ""
         if (!full) return "进入全屏"
-        if (live === 1 || waiting) return "取消连接"
+        if (connecting || waiting) return "取消连接"
+        if (!fullGranted) return "等待全屏"
+        if (stale) return "重新连接"
         if (live < 0) return "重试"
-        return "开启 CarPlay"
+        return "继续连接"
     }
 
     Rectangle {
@@ -82,10 +123,11 @@ Item {
         objectName: "box"
         x: plane.safeX; y: plane.freeY
         width: plane.safeWidth; height: plane.safeY + plane.safeHeight - y
-        visible: width > 0 && height > 0 && (plane.full || plane.layoutState === 3) && plane.live !== 3
+        visible: plane.validArea && (plane.full || plane.layoutState === 3) && plane.live !== 3
         enabled: visible
         clip: true
-        color: plane.showing ? "black" : T.surface
+        // A missed render during a layout transition still has the tile's normal surface.
+        color: T.surface
 
         Item {
             id: panel
@@ -129,9 +171,9 @@ Item {
                 objectName: "headline"
                 text: plane.headline; color: T.text
                 x: panel.start; width: panel.available
-                y: panel.tall ? parent.height - 338 : Math.max(4, Math.round((parent.height - 264) / 2))
+                y: panel.tall ? parent.height - 338 : Math.max(4, Math.round((parent.height - (action.visible ? 264 : 142)) / 2))
                 horizontalAlignment: panel.tall ? Text.AlignHCenter : Text.AlignLeft
-                font.pixelSize: panel.tall ? 52 : panel.slim ? 30 : 36
+                font.pixelSize: panel.tall ? 52 : panel.slim || text.length > 8 ? 30 : 36
                 font.bold: true
             }
             Text {
@@ -144,34 +186,49 @@ Item {
                 wrapMode: Text.Wrap
             }
             Key {
+                id: action
                 objectName: "action"
-                compact: !panel.tall
+                visible: !plane.entering && plane.car > 0 && !plane.videoLocked
+                secondary: plane.full && (plane.connecting || plane.waiting)
+                compact: !panel.tall || secondary
                 sunrise: plane.sunrise
-                x: panel.tall ? 64 : panel.start
-                width: panel.tall ? parent.width - 128 : panel.available
-                height: panel.tall ? 96 : panel.slim ? 66 : 82
+                x: panel.tall ? (parent.width - width) / 2 : panel.start
+                width: panel.tall ? (secondary ? 228 : parent.width - 128) : panel.available
+                height: panel.tall && !secondary ? 96 : panel.slim ? 66 : 82
                 anchors.bottom: parent.bottom
                 anchors.bottomMargin: panel.tall ? 58 : Math.max(8, Math.round((parent.height - 264) / 2))
-                enabled: panel.visible && plane.car > 0 && !plane.videoLocked
+                enabled: visible && panel.visible && plane.car > 0 && !plane.videoLocked &&
+                         (plane.layoutState === 3 || plane.fullGranted || plane.connecting || plane.waiting)
                 label: plane.actionLabel
                 onTapped: {
-                    if (!plane.full) { plane.fullScreenAsked(); return }
-                    if (plane.live === 1 || plane.waiting) { plane.waiting = false; plane.command(2, 0); return }
-                    plane.waiting = plane.car === 1
+                    if (!enabled || !visible) return
+                    if (plane.canPrepare) { plane.command(4, 1); return }
+                    if (plane.layoutState === 3) { plane.fullScreenAsked(); return }
+                    if (plane.connecting || plane.waiting) { plane.command(2, 0); return }
+                    if (!plane.fullGranted) return
+                    if (plane.stale) { plane.command(5, 1); return }
                     plane.command(1, 1)
                     plane.command(2, 1)
                 }
             }
         }
-        Text {
-            objectName: "again"; text: "重新插拔 iPhone 即可使用全屏"
-            anchors.horizontalCenter: parent.horizontalCenter; anchors.bottom: parent.bottom; anchors.bottomMargin: 62
-            visible: plane.showing && plane.size === 1 && plane.pictureHeight > 0 && plane.pictureHeight < 600
-            color: T.secondary; font.pixelSize: 26
-        }
         MouseArea {
             objectName: "touch"; anchors.fill: parent
-            enabled: plane.showing && !plane.videoLocked; onPressed: plane.command(3, 1)
+            visible: plane.fullGranted && plane.frameReady
+            enabled: visible
+            onPressed: plane.command(3, 1)
+        }
+        MouseArea {
+            objectName: "previewTap"; anchors.fill: parent
+            visible: plane.preview && box.visible
+            enabled: visible
+            property bool held: false
+            onPressed: held = false
+            onPressAndHold: {
+                held = true
+                if (enabled && plane.preview) plane.command(5, 1)
+            }
+            onClicked: if (!held && plane.preview) plane.fullScreenAsked()
         }
     }
 }

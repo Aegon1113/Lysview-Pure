@@ -1,6 +1,6 @@
 /* Upstream: https://github.com/Lystic317/lysviewv2.0/blob/3d4481ffd7759bb0c4a5098dffde387fb5875c3f/view/log.c
  * Logging via aaayd/SensusMirror.
- * Lysview Pure, modified 2026-12-28: Limit log rotation to application-owned log names.
+ * Lysview Pure, modified 2026-12-29: Track incomplete writes and rotate only application logs.
  * See SOURCES.md and NOTICE.txt for authors and licenses.
  */
 /* log.c - the log. A line goes into memory and a thread takes it to the disk five times a second, so writing one costs no time
@@ -16,11 +16,13 @@ wchar_t g_out[300];
 static lock lk;
 static char *mem;
 static u32 put_at, got_at, lost, written;
-static volatile u32 on_disk;                           /* up to where of put_at */
+static _Atomic u32 on_disk;
+static _Atomic int io_failed;
 static wchar_t file[340];
-static HANDLE out = INVALID_HANDLE_VALUE;
+static _Atomic(HANDLE) out = INVALID_HANDLE_VALUE;
 static int started;
 static HANDLE wake;
+static int worker;
 
 void log_line(int level, const char *f, ...)
 {
@@ -43,26 +45,56 @@ void log_line(int level, const char *f, ...)
   lock_out(&lk);
 }
 
-static void to_disk(void)
+/* Only the log thread advances this transaction. A short write resumes
+ * at the first unwritten byte. A failed flush retries the flush alone.
+ * Keep the ring reserved until the whole batch is durable. */
+static int to_disk(void)
 {
-  static char piece[16384];
-  for (;;) {
-    u32 n, l;
-    lock_in(&lk);
-    n = put_at - got_at;
-    if (n > sizeof piece) n = sizeof piece;
-    for (u32 i = 0; i < n; i++) piece[i] = mem[(got_at + i) % ROOM];
-    while (n && piece[n - 1] != '\n') n--;
-    got_at += n;
-    l = lost; lost = 0;
-    lock_out(&lk);
-    DWORD put;
-    if (l) { char t[80]; int k = fmt(t, sizeof t, "ERROR [log] %u lines lost here: too many at once\r\n", l); WriteFile(out, t, (DWORD)k, &put, 0); }
-    if (!n) return;
-    if (out != INVALID_HANDLE_VALUE) { WriteFile(out, piece, n, &put, 0); FlushFileBuffers(out); }
-    written += n;
-    on_disk = got_at;
+  static char piece[16384 + 160];
+  static u32 size, sent, lines, failures;
+  if (out == INVALID_HANDLE_VALUE) {
+    out = CreateFileW(file, GENERIC_WRITE, FILE_SHARE_READ, 0, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, 0);
+    if (out == INVALID_HANDLE_VALUE) goto failed;
   }
+  for (;;) {
+    if (!size) {
+      lock_in(&lk);
+      if (lost) {
+        size = (u32)fmt(piece, 80, "ERROR [log] %u lines lost here: too many at once\r\n", lost);
+        lost = 0;
+      }
+      if (failures) {
+        size += (u32)fmt(piece + size, 80, "ERROR [log] %u disk attempts failed before recovery\r\n", failures);
+        failures = 0;
+      }
+      lines = put_at - got_at;
+      if (lines > 16384) lines = 16384;
+      for (u32 i = 0; i < lines; i++) piece[size + i] = mem[(got_at + i) % ROOM];
+      while (lines && piece[size + lines - 1] != '\n') lines--;
+      lock_out(&lk);
+      size += lines;
+      if (!size) return 1;
+    }
+    if (sent < size) {
+      DWORD put = 0;
+      int ok = WriteFile(out, piece + sent, size - sent, &put, 0);
+      if (put > size - sent) goto failed;
+      sent += put;
+      if (!ok || sent < size) goto failed;
+    }
+    if (!FlushFileBuffers(out)) goto failed;
+    lock_in(&lk);
+    written += size;
+    got_at += lines;
+    on_disk = got_at;
+    lock_out(&lk);
+    sent = size = 0;
+    io_failed = 0;
+  }
+failed:
+  failures++;
+  io_failed = 1;
+  return 0;
 }
 
 /* a crash: written straight to the file, as there may be no later. The addresses are counted from ihu_main, whose place is in the log. */
@@ -87,7 +119,10 @@ static DWORD log_thread(void *unused)
 {
   (void)unused;
   touch_stack(6);
-  for (;; WaitForSingleObject(wake, 200)) to_disk();
+  for (;;) {
+    if (!to_disk()) { Sleep(500); continue; }
+    if (!wake || WaitForSingleObject(wake, 200) == 0xffffffffu) Sleep(200);
+  }
   return 0;
 }
 
@@ -100,10 +135,17 @@ static int number_of(const wchar_t *name)              /* "view-0012.log" -> 12,
   return n;
 }
 
+/* A wrapped series can contain 9999 together with 0001..0003. Count
+ * these as consecutive runs, retaining only previous application logs. */
+static int run_number(int n, int wrapped)
+{
+  return wrapped && n > 0 && n <= RUNS ? n + 9999 : n;
+}
+
 void log_start(void)
 {
   WIN32_FIND_DATAW r;
-  int last = 0;
+  int last = 0, low = 0, wrapped = 0;
   lock_init(&lk);
   mem = ihu_alloc(ROOM);
   wsprintfW(g_out, L"%sout", g_data);
@@ -114,17 +156,31 @@ void log_start(void)
     if (h == INVALID_HANDLE_VALUE) break;
     do {
       int n = number_of(r.cFileName);
-      if (n > last) last = n;
+      if (r.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+      if (!pass) {
+        if (n > last) last = n;
+        if (n > low && n <= RUNS) low = n;
+      } else n = run_number(n, wrapped);
       if (pass && n >= 0 && n <= last - RUNS && !(r.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {      /* old logs */
         wsprintfW(file, L"%s\\%s", g_out, r.cFileName);
         DeleteFileW(file);
       }
     } while (FindNextFileW(h, &r));
     FindClose(h);
+    if (!pass && last == 9999 && low) {
+      wrapped = 1;
+      last = run_number(low, wrapped);
+    }
   }
-  last = last % 9999 + 1;
-  wsprintfW(file, L"%s\\view-%04d.log", g_out, last);
-  out = CreateFileW(file, GENERIC_WRITE, FILE_SHARE_READ, 0, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, 0);
+  /* Never truncate a previous run if cleanup failed or a directory
+   * occupies the intended name. Bound probing even on a faulty disk. */
+  for (int i = 0; i < 16; i++) {
+    last = last % 9999 + 1;
+    wsprintfW(file, L"%s\\view-%04d.log", g_out, last);
+    if (GetFileAttributesW(file) == INVALID_FILE_ATTRIBUTES) break;
+  }
+  out = CreateFileW(file, GENERIC_WRITE, FILE_SHARE_READ, 0, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, 0);
+  io_failed = out == INVALID_HANDLE_VALUE;
   started = mem != 0;
   HANDLE core = LoadLibraryW(L"coredll.dll");
   void *(*fast)(void *, const void *, size_t) = core ? GetProcAddressW(core, L"memcpy") : 0;
@@ -135,13 +191,22 @@ void log_start(void)
   GetLocalTime(t);
   LOG("[log] run %d, %04d-%02d-%02d %02d:%02d:%02d by the unit's clock; the numbers in front are seconds since the unit started", last, t[0], t[1], t[3], t[4], t[5], t[6]);
 }
-void log_run(void) { wake = CreateEventW(0, 0, 0, 0); thread_start("log", log_thread, 0, 0, 251); }
+void log_run(void)
+{
+  if (!started) return;
+  wake = CreateEventW(0, 0, 0, 0);
+  worker = thread_start("log", log_thread, 0, 0, 251) != 0;
+}
 
 void log_sync(void)
 {
-  u32 to = put_at, t = GetTickCount();
+  if (!worker) return;
+  lock_in(&lk);
+  u32 to = put_at;
+  lock_out(&lk);
+  u32 t = GetTickCount();
   if (wake) SetEvent(wake);
-  while ((int)(on_disk - to) < 0 && GetTickCount() - t < 1000) Sleep(2);
+  while (!io_failed && (int)(on_disk - to) < 0 && GetTickCount() - t < 1000) Sleep(2);
 }
 
 /* ---- small things that need the log ---- */

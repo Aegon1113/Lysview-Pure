@@ -1,5 +1,5 @@
 /* Upstream: https://github.com/Lystic317/lysviewv2.0/blob/3d4481ffd7759bb0c4a5098dffde387fb5875c3f/view/unit.h
- * Lysview Pure, modified 2026-12-28: Expose video lifecycle, rendering failure and handoff state to the view.
+ * Lysview Pure, modified 2026-12-29: Share grant and GPU lease status across the presentation threads.
  * See SOURCES.md and NOTICE.txt for authors and licenses.
  */
 /* unit.h - what the files of Lysview share. Everything here is C; the window is C++ (shell.cpp). */
@@ -36,16 +36,35 @@ void touch_stack(int pages);                           /* before a function with
 
 /* ---- carplay.c ---- */
 enum { FULL_X = 10, FULL_Y = 56, FULL_W = 748, FULL_H = 856 };       /* the place an app gets in full view */
+/* Display pixels after SPS cropping, never the block grid or the stride. */
+static inline int native_frame(int width, int height) { return width == FULL_W && height == FULL_H; }
+static inline int native_view(int x, int y, int width, int height)
+{
+  return native_frame(width, height) && x >= 0 && y >= 0 && x <= 768-FULL_W && y <= 1024-FULL_H;
+}
 enum { LINK_DIRTY = -3, LINK_OTHER, LINK_CLOSED, LINK_NONE, LINK_READY, LINK_PHONE };
-enum { LIVE_NO_DECODER = -4, LIVE_NO_PICTURE, LIVE_NO_ANSWER, LIVE_NO_RING, LIVE_NO, LIVE_ASKED, LIVE_YES, LIVE_PAUSED };
+enum { LIVE_STALE = -5, LIVE_NO_DECODER = -4, LIVE_NO_PICTURE, LIVE_NO_ANSWER, LIVE_NO_RING, LIVE_NO, LIVE_ASKED, LIVE_YES, LIVE_PAUSED };
 extern SHARED_ATOMIC int carplay_link;                      /* the unit's CarPlay program: not the one we know, cannot be reached, not found yet, there, there with an iPhone */
 extern SHARED_ATOMIC int carplay_size;                      /* 0: the unit's own; 1: ours from the next connection on; 2: ours; 3: the unit's own from the next connection on */
 extern SHARED_ATOMIC int carplay_live;                      /* below 0: why it ended */
-extern SHARED_ATOMIC int carplay_x, carplay_y, carplay_w, carplay_h;      /* where the picture is. carplay_w 0: there is none */
+enum { REFRESH_OFF, REFRESH_BUSY, REFRESH_EMPTY, REFRESH_NO_KEY, REFRESH_CANCELLED, REFRESH_NO_ACK };
+extern SHARED_ATOMIC int carplay_refresh;  /* UI only. Never a video or touch grant. */
+extern SHARED_ATOMIC int carplay_w, carplay_h;      /* decoded source size, never the display size */
+unsigned carplay_source(void); /* actual SPS dimensions, high 16 bits = width */
 void carplay_start(void);
 void carplay_resize(void);                             /* the full size, for the next iPhone that connects; explicit opt-in only */
 void carplay_show(int on);                             /* it is shown whenever the app is in full view, until 0 or until it fails */
-void carplay_full(int on);                             /* whether the app is in full view */
+enum { SURFACE_OFF, SURFACE_MOVING, SURFACE_TILE, SURFACE_FULL };
+void carplay_surface(int mode, int x, int y, int width, int height, int retain);
+void carplay_park(void);
+void carplay_granted(void);
+int carplay_wanted(void);
+int carplay_priority_clear(void);
+int carplay_entry_clear(void);
+int carplay_enter(void);
+void carplay_reconnect(void);
+void carplay_manual_full(void);
+int carplay_resume_tile(void);    /* one HMI request only after a camera release */
 int carplay_drawable(void);
 void carplay_press(void);                              /* a finger has come down on the picture */
 void carplay_end(void);                                /* before the program ends: the unit's own size again */
@@ -55,23 +74,34 @@ void set_start_codes(u8 *p, u32 n);                    /* in place of each unit'
 extern SHARED_ATOMIC int video_failed;                      /* 1: the decoder cannot be had */
 extern SHARED_ATOMIC unsigned video_pictures;               /* how many have been decoded */
 void video_start(int width, int height, int crop_x, int crop_y, int crop_w, int crop_h);     /* a new stream */
-void video_push(const u8 *p, u32 n, u32 ts, int config);
+/* Swap an owned packet for an idle allocation. No pointers into the shared
+ * ring or the component's private buffers may be queued. The prefix ends
+ * at the first picture slice, or equals n for a packet without slices. */
+void video_push(u8 **p, u32 *capacity, u32 n, u32 ts, u32 prefix, int idr);
 int video_room(void);                                  /* how many more video_push takes now */
 void video_stop(void);
 int video_drained(void);
 int video_blocked(void);
 int video_prepare(void);
 void video_wait_stopped(void);
-/* the newest picture: planes of w x h bytes and w/2 x h/2 pairs; 0: none. Drawing thread only; it stays valid until the next call. */
-const u8 *video_take(const u8 **uv, int *w, int *h, int *fresh, u32 *session);
+/* A nonzero stride means an OMX buffer is leased through video_done().
+ * Never read the pixels after returning the lease. */
+const u8 *video_take(const u8 **uv, int *w, int *h, int *fresh, u32 *session, int *stride, int *rows);
+void video_done(void);
+void video_layout_changed(int leaving);
+enum { DIRECT_SLOW_MS = 750, DIRECT_TIMEOUT_MS = 7000 };
+int screen_recovering(void);
+int screen_timed_out(void);
+int screen_direct(void);
 int video_current(u32 session);
 
 /* ---- screen.c ---- */
 int screen_start(void);
 int screen_failed(void);                               /* terminal for this process, including Qt hookup failures */
 void screen_fail(void);
-void screen_place(int x, int y, int w, int h);
+void screen_place(int x, int y, int w, int h, int tile);
 void screen_draw(void);
+int screen_presented(void);                           /* current layout and decoder have a confirmed picture */
 extern SHARED_ATOMIC unsigned screen_drawn;
 
 

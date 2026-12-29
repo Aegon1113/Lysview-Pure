@@ -2,7 +2,7 @@
 
 Pure 0.2.5 的直接基线为 [Lystic317/lysviewv2.0](https://github.com/Lystic317/lysviewv2.0/tree/3d4481ffd7759bb0c4a5098dffde387fb5875c3f)，完整提交为 `3d4481ffd7759bb0c4a5098dffde387fb5875c3f`。上游标注的应用作者包括 Zephyre195 与 aaayd。这里区分直接取用的基线、基线内嵌的第三方文件和接口研究参考，避免把较早作者的工作归到 Pure 名下。
 
-Pure 版本修改日期为 2026-12-28。改动过的程序文件在开头标有原链接、变更和日期。下表给出对应的上游版本，文件内原有的更早来源注释一并保留。主要功能差异见[更新记录](CHANGELOG.md)。
+Pure 版本修改日期为 2026-12-28 至 2026-12-29。改动过的程序文件在开头标有原链接、变更和日期。下表给出对应的上游版本，文件内原有的更早来源注释一并保留。主要功能差异见[更新记录](CHANGELOG.md)。
 
 ## 更早来源与适用范围
 
@@ -17,10 +17,19 @@ Pure 版本修改日期为 2026-12-28。改动过的程序文件在开头标有�
 
 Required Notice: Copyright (c) 2026 aaayd (https://github.com/aaayd)
 
+## 0.2.6 参考实现
+
+[CarPlay Full 0.5.1](https://github.com/nis057489/Sensus_Fullscreen_Carplay/tree/81d508be6bb0748cdb5a423283f75166843d1a45) 对应的 [CarPlay Core](https://github.com/nis057489/Sensus-CarPlay-Core/tree/cfc112a080e8433a178b9aaf8fbda6e5094c952a) 由 nis057489 发布，按 GPL v2 保留来源。参考 core/shared.c 的原生像素缓冲区接口、core/screen.c 的 NV12 采样和卡片裁剪、core/video.c 的解码缓冲区借用方式。Pure 的 [direct.h](view/direct.h)、[screen.c](view/screen.c) 和 [video.c](view/video.c) 使用逐帧导入、同步释放和原纹理上传回退。窗口和触摸策略由 Pure 实现。
+
+新增 [桌面着色器校验](tests/check_gles.py) 使用本机 ANGLE 和合成图，不依赖原厂程序。未引入上游 VBF 脚本。
+
 ## Pure 新增内容
 
+- [界面恢复测试](tests/recovery_ui.py)、[启动专项](tests/check_startup.py)及其[场景](tests/startup_cases.py)沿用本仓库的模拟环境。[会话报告](tools/session_report.py)和[报告测试](tests/check_sessions.py)用于本地日志整理。
+
+- Pure 新增[窗口切换与计时器测试](tests/check_layout.py)及其[用例](tests/layout_cases.py)、[解码重开测试](tests/check_decoder.py)、[日志写入测试](tests/check_log_io.py)，都使用随仓库提供的 ARM 测试环境。
 - [故障场景](tests/stress_cases.py)和[压力测试入口](tests/test_stress.py)由 Pure 增加，复用上表中的 ARM 模拟环境。构建和测试依赖由 [requirements.txt](requirements.txt) 固定，通过包管理器安装。
-- [薄雾单灯](assets/A1-mist.png)、[日出双灯](assets/B1-sunrise.png)和[黄昏双灯](assets/B1-sunset.png)是为 Pure 生成的设计图。视觉灵感来自沃尔沃 S60 日行灯和 [macOS 太浩湖晨昏壁纸](https://basicappleguy.com/basicappleblog/dynamic-tahoe-wallpapers) 的配色。未打包 Apple 原壁纸或原车照片。[docs 中的图片](docs/)来自本版构建与桌面 Qt 渲染。
+- [薄雾单灯](assets/A1-mist.png)、[日出双灯](assets/B1-sunrise.png)和[黄昏双灯](assets/B1-sunset.png)是为 Pure 生成的设计图。视觉灵感来自沃尔沃 S60 日行灯和 [macOS 太浩湖晨昏壁纸](https://basicappleguy.com/basicappleblog/dynamic-tahoe-wallpapers) 的配色。未打包 Apple 原壁纸或原车照片。[docs](docs/) 中的等待、重试和停用页面来自 0.2.15 桌面 Qt 实际渲染。
 - [硬件清单](BENCH.md)、[测试记录](TESTING.md)、本文件和[更新记录](CHANGELOG.md)为 Pure 整理。旧网页组件关联的 stb_image、Mozilla 证书列表及 USB 打包参考 vbf-usb-pack 已随对应功能移除。它们的原始鸣谢可在[上游 README](https://github.com/Lystic317/lysviewv2.0/blob/3d4481ffd7759bb0c4a5098dffde387fb5875c3f/README.md)核对。
 
 ## 逐文件对照
@@ -38,7 +47,7 @@ Required Notice: Copyright (c) 2026 aaayd (https://github.com/aaayd)
 | [ihu/LICENSE.md](ihu/LICENSE.md) | 原样保留 | [Lysview 原件](https://github.com/Lystic317/lysviewv2.0/blob/3d4481ffd7759bb0c4a5098dffde387fb5875c3f/ihu/LICENSE.md) |
 | [ihu/libc/stdlib.h](ihu/libc/stdlib.h) | 原样保留 | [Lysview 原件](https://github.com/Lystic317/lysviewv2.0/blob/3d4481ffd7759bb0c4a5098dffde387fb5875c3f/ihu/libc/stdlib.h) |
 | [ihu/libc/string.h](ihu/libc/string.h) | 原样保留 | [Lysview 原件](https://github.com/Lystic317/lysviewv2.0/blob/3d4481ffd7759bb0c4a5098dffde387fb5875c3f/ihu/libc/string.h) |
-| [ihu/manifest.py](ihu/manifest.py) | 原样保留 | [Lysview 原件](https://github.com/Lystic317/lysviewv2.0/blob/3d4481ffd7759bb0c4a5098dffde387fb5875c3f/ihu/manifest.py) |
+| [ihu/manifest.py](ihu/manifest.py) | 改用显式 UTF-16LE、BOM 和 CRLF，应用状态设为 Release | [Lysview 原件](https://github.com/Lystic317/lysviewv2.0/blob/3d4481ffd7759bb0c4a5098dffde387fb5875c3f/ihu/manifest.py) |
 | [ihu/openihu/LICENSE](ihu/openihu/LICENSE) | 原样保留 | [Lysview 原件](https://github.com/Lystic317/lysviewv2.0/blob/3d4481ffd7759bb0c4a5098dffde387fb5875c3f/ihu/openihu/LICENSE) · [SDK 原件](https://github.com/x119/OpenIHU/blob/86e343f82b2eb9caf185333b2bb8203b89286e3e/sdk/LICENSE) |
 | [ihu/openihu/README.md](ihu/openihu/README.md) | 原样保留 | [Lysview 原件](https://github.com/Lystic317/lysviewv2.0/blob/3d4481ffd7759bb0c4a5098dffde387fb5875c3f/ihu/openihu/README.md) |
 | [ihu/openihu/crt/crt0.c](ihu/openihu/crt/crt0.c) | 原样保留 | [Lysview 原件](https://github.com/Lystic317/lysviewv2.0/blob/3d4481ffd7759bb0c4a5098dffde387fb5875c3f/ihu/openihu/crt/crt0.c) · [SDK 原件](https://github.com/x119/OpenIHU/blob/86e343f82b2eb9caf185333b2bb8203b89286e3e/sdk/crt/crt0.c) |
