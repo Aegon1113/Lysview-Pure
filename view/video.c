@@ -1,6 +1,6 @@
 /* Upstream: https://github.com/Lystic317/lysviewv2.0/blob/3d4481ffd7759bb0c4a5098dffde387fb5875c3f/view/video.c
  * Video decoder via aaayd/SensusAuto.
- * Lysview Pure, modified 2026-12-29: Await late GPU leases and recover from rejected optional pools.
+ * Lysview Pure, modified 2026-12-30: Verify runtime NV12 changes before publishing decoder output.
  * See SOURCES.md and NOTICE.txt for authors and licenses.
  */
 /* video.c - the unit's own H.264 decoder (Renesas OpenMAX IL, libomxr_core.dll), used the way the unit's DecoderFilterH264.dll
@@ -15,6 +15,7 @@
 enum { STATE_LOADED = 1, STATE_IDLE = 2, STATE_RUN = 3, CMD_STATE = 0 };
 enum { P_VIDEO_INIT = 0x01000004, P_PORT = 0x02000001, P_FORMAT = 0x06000001, P_STORE_UNIT = 0x7F005000 };
 enum { FLAG_EOS = 1, FLAG_END_OF_FRAME = 0x10, NV12 = 0x15, TRY_LATER = (int)0x80001011 };
+enum { FLAG_DECODE_ONLY = 4, FLAG_CORRUPT = 8, FLAG_CONFIG = 0x80, PORT_CHANGED = 3 };
 
 typedef struct {                                       /* OMX_BUFFERHEADERTYPE */
   u32 size, version; u8 *data; u32 room, filled, offset; void *app, *platform, *in_private, *out_private, *mark, *mark_data;
@@ -62,6 +63,31 @@ enum { CPU_PICTURES = 3 };
 static u8 *picture[CPU_PICTURES];
 static u32 picture_room;
 static int pic_w, pic_h, newest = -1, showing = -1, is_fresh, picture_mode;
+/* A static page can have no further output until tapped. Identify the
+ * exact buffer that reached a completed draw. A later callback, even
+ * one discarded at a surface boundary, makes it ineligible. All under lk. */
+static u32 last_output, taking_output, kept_output, still_session, take_baseline;
+_Atomic unsigned video_repaints;
+/* Keep the oldest outstanding timestamp across coalesced publications.
+ * Clearing it when the renderer actually takes the frame lets the GUI
+ * detect a lost Qt notification without another pixel buffer. */
+_Atomic u32 video_queued_at;
+enum { FRESH_OUTPUT = 1, REVALIDATED_STILL = 2 };
+
+static void queued(int kind)
+{
+  is_fresh = kind;
+  if (!video_queued_at) {
+    u32 now = GetTickCount();
+    video_queued_at = now ? now : ~0u;
+  }
+}
+
+int video_waiting(void)
+{
+  u32 start = video_queued_at;
+  return start && GetTickCount() - start >= 64 && video_queued_at == start;
+}
 
 void video_push(u8 **p, u32 *capacity, u32 n, u32 ts, u32 prefix, int idr)
 {
@@ -111,6 +137,11 @@ static _Atomic int broken;                            /* errors since the last p
 #define PORT_WORDS 24
 static u32 port[2][PORT_WORDS];
 static u32 first_port;
+/* The allocation contract in port[] never changes while a pool exists.
+ * Only the picture worker refreshes its sampling geometry. A notification
+ * suspends presentation immediately, even when a GL read is in flight. */
+static u32 raster[PORT_WORDS], output_notice, suspended_session, pool_room;
+static int watch_output;
 #define MOST 32
 static omx_buffer *in_all[MOST], *out_all[MOST];
 static omx_buffer *in_free[MOST], *out_full[MOST];
@@ -143,7 +174,7 @@ static omx *collecting;
 static u32 collecting_id;
 static _Atomic int collected_loaded;
 static int callback_fault, track_buffers, awaiting_input;
-static unsigned char pending_in[MOST], pending_out[MOST];
+static unsigned char pending_in[MOST], pending_out[MOST], old_raster[MOST];
 static int current_callback(omx *h, void *app)
 {
   return h && h == active && cookie && (u32)app == cookie;
@@ -162,11 +193,18 @@ static int on_omx_event(omx *h, void *app, u32 event, u32 a, u32 b, void *p)
   int state_change = !event && a == CMD_STATE;
   if (state_change) at_state = b;
   if (event == 1 && a != 0x80001005u) broken++;
-  if (event == 1 || event == 3) callback_fault = 1;
+  if (event == 1 || event == PORT_CHANGED) callback_fault = 1;
+  int refresh = event == PORT_CHANGED && watch_output && (a == first_port + 1 || a == ~0u);
+  if (refresh) {
+    if (!output_notice) suspended_session = frame_session;
+    if (!++output_notice) ++output_notice;
+    frame_session = 0;
+  }
   lock_out(&lk);
+  if (refresh) SetEvent(filled_event);
   if (state_change) SetEvent(state_event);
   if (event == 1) LOGE("[video] the decoder reports error %x (%u)", a, b);
-  else if (event == 3) LOG("[video] the decoder has new settings for port %u (%x)", a, b);
+  else if (event == PORT_CHANGED) LOG("[video] the decoder has new settings for port %u (%x)", a, b);
   else LOGD("[video] decoder event %u: %x %x", event, a, b);
   return 0;
 }
@@ -205,7 +243,12 @@ static int on_filled(omx *h, void *app, omx_buffer *b)
     ok = 0;
   }
   if (ok) {
-    out_layout[out_put % MOST] = picture_layout;
+    /* A pre-change submission may complete after the new settings are
+     * visible. Its bytes do not carry a trustworthy new stride. Return it
+     * on the ordinary worker, just like a frame from a retired surface. */
+    int discard = old_raster[i] || (b->flags & (FLAG_DECODE_ONLY | FLAG_CORRUPT | FLAG_CONFIG));
+    if (!discard && b->filled) last_output = out_put + 1;
+    out_layout[out_put % MOST] = picture_layout - (u32)discard;
     out_full[out_put++ % MOST] = b;
   }
   lock_out(&lk);
@@ -218,6 +261,7 @@ static int submit_output(omx_buffer *b)
   int i = buffer_index(out_all, b);
   if (!picture_mode || generation != asked) { lock_out(&lk); return 0; }
   if (i < 0 || pending_out[i]) { lock_out(&lk); return -1; }
+  old_raster[i] = 0;
   pending_out[i] = 1;
   lock_out(&lk);
   int e = dec->fill(dec, b);
@@ -393,7 +437,7 @@ static int release_pool(int idle)
   collecting = dec; collecting_id = cookie;
   collected_loaded = at_state == STATE_LOADED;
   active = 0; cookie = 0; frame_session = 0; picture_mode = 0;
-  latest = reader = 0; newest = -1; is_fresh = 0;
+  latest = reader = 0; newest = -1; is_fresh = 0; video_queued_at = 0;
   in_put = in_got = out_put = out_got = retire_in = retire_out = 0;
   memset(in_all, 0, sizeof in_all); memset(out_all, 0, sizeof out_all);
   memset(in_free, 0, sizeof in_free); memset(out_full, 0, sizeof out_full);
@@ -479,7 +523,8 @@ static int shut(int allow_park)
    * thread. Never release OMX memory under a stalled reader or driver. */
   lock_in(&lk);
   int leased = reading;
-  picture_mode = 0; frame_session = 0; newest = -1; latest = 0;
+  watch_output = 0;
+  picture_mode = 0; frame_session = 0; video_queued_at = 0; newest = -1; latest = 0;
   lock_out(&lk);
   u32 start = GetTickCount();
   while ((taking || reading) && GetTickCount() - start < 1000) Sleep(1);
@@ -487,13 +532,14 @@ static int shut(int allow_park)
     /* The feed thread has already stopped publication. Keep the CarPlay
      * thread responsive but do not enter Idle, recycle or replace this
      * component until the rendering thread relinquishes its actual lease.
-     * Waits here are bounded independently of the driver-call watchdog. */
+     * After the UI deadline quarantine the lease on this same worker.
+     * No further OMX calls until a positive return. Quit and permanent
+     * ownership failures still take the conservative shutdown path. */
     allow_park = 0;
     LOG("[video] waiting for late picture reader");
-    while (reading && !quitting && !screen_failed() && !screen_timed_out() &&
-           GetTickCount() - start < DIRECT_TIMEOUT_MS) {
+    while (reading && !quitting && !screen_failed()) {
       draining();
-      WaitForSingleObject(state_event, 50);
+      WaitForSingleObject(state_event, screen_timed_out() ? 200 : 50);
     }
     if (!reading) LOG("[video] late picture reader released after %u ms", GetTickCount() - start);
   }
@@ -602,6 +648,9 @@ static int open_component(int w, int h, int *expanded)
   e = dec->get(dec, P_STORE_UNIT, unit);
   if (!e) { unit[3] = 0; e = dec->set(dec, P_STORE_UNIT, unit); }
   LOGD("[video] whole pictures at a time: %x", e);
+  lock_in(&lk);
+  watch_output = 1; output_notice = suspended_session = 0;
+  lock_out(&lk);
   for (u32 i = 0; i < 2; i++) { port[i][0] = 0x60; port[i][2] = first_port + i; TRY("port settings read back", dec->get(dec, P_PORT, port[i])); show_port("now", port[i]); }
   if (port[0][4] > MOST || port[1][4] > MOST || !port[0][4] || !port[1][4]) { LOGE("[video] a number of buffers that cannot be"); return 0; }
 
@@ -612,6 +661,8 @@ static int open_component(int w, int h, int *expanded)
     u64 total = (u64)port[0][4]*port[0][6] + (u64)port[1][4]*port[1][6];
     if (total > POOL_LIMIT) { LOGE("[video] replacement pool too large"); return 0; }
   }
+  memcpy(raster, port[1], sizeof raster);
+  pool_room = ~0u;
   u32 allocated = 0;
   if (go_to(STATE_IDLE, "idle")) return 0;
   for (u32 k = 0; k < 2; k++) for (u32 i = 0; i < port[k][4]; i++) {
@@ -631,6 +682,7 @@ static int open_component(int w, int h, int *expanded)
     }
     if (!i) LOGD("[video] buffers of port %u: header size %x version %x, %u bytes at %x", first_port + k, b->size, b->version, b->room, (u32)b->data);
     (k ? out_all : in_all)[i] = b;
+    if (k && b->room < pool_room) pool_room = b->room;
     if (!k) { lock_in(&lk); in_free[in_put++ % MOST] = b; lock_out(&lk); }
   }
   if (!reached(STATE_IDLE, "idle", 0)) return 0;
@@ -664,7 +716,7 @@ static int run_decoder(int resumed)
     fed = fed_bytes = ready_told = 0;
     lock_in(&lk);
     retire_in = retire_out = in_put = in_got = out_put = out_got = 0;
-    newest = -1; latest = 0; is_fresh = 0;
+    newest = -1; latest = 0; is_fresh = 0; video_queued_at = 0;
     memset(retired, 0, sizeof retired);
     memset(out_full, 0, sizeof out_full);
     for (int p = 0; p < 2; ++p) for (u32 i = 0; i < port[p][4]; ++i) {
@@ -681,10 +733,13 @@ static int run_decoder(int resumed)
   if (current) {
     if (!++presentation) ++presentation;
     track_buffers = 1; awaiting_input = resumed;
-    picture_mode = 1; frame_session = presentation;
+    watch_output = picture_mode = 1;
+    if (output_notice) suspended_session = presentation;
+    else frame_session = presentation;
   }
   lock_out(&lk);
   if (!current) return 1;   /* A newer stop owns the drain and its timeout. */
+  SetEvent(filled_event);
   for (u32 i = 0; i < port[1][4]; i++) {
     int r = submit_output(out_all[i]);
     if (r) { LOGE("[video] giving output buffer %u: %x", i, r); return 0; }
@@ -959,9 +1014,53 @@ stalled:
 }
 
 /* ---- the thread that takes the pictures ---- */
+/* GetParameter can itself call back or block. Only the picture worker
+ * calls it here, with taking held across the call and lk released. A new
+ * notification, unplug or stop invalidates an unanswered query. */
+static void refresh_output(u32 notice)
+{
+  u32 p[PORT_WORDS] = { 0x60, 0, first_port + 1 };
+  int err = dec->get(dec, P_PORT, p);
+  u32 row = p[14], rows = p[15] ? p[15] : p[13];
+  u32 w = (u32)now.cw, h = (u32)now.ch, x = (u32)now.x, y = (u32)now.y;
+  int safe = !err && p[2] == first_port + 1 && p[20] == NV12 && p[19] == port[1][19] &&
+      p[4] == port[1][4] && p[5] <= p[4] && p[6] && p[6] <= pool_room &&
+      (p[12] == (u32)now.w || (!x && p[12] == w)) &&
+      (p[13] == (u32)now.h || (!y && p[13] == h)) &&
+      row >= x + w && rows >= y + h && row <= 4096 && rows <= 4096 &&
+      !((row | rows) & 1) && row * rows + row * ((y + h) / 2 - 1) + x + w <= pool_room;
+  lock_in(&lk);
+  if (!picture_mode || generation != asked || !wanted || output_notice != notice) {
+    lock_out(&lk); return;
+  }
+  output_notice = 0;
+  int changed = !safe || p[12] != raster[12] || p[13] != raster[13] ||
+      p[14] != raster[14] || p[15] != raster[15] || p[5] != raster[5];
+  if (changed) {
+    /* Outgoing readers retain their old lease until video_done. Invalidate
+     * queued pictures, late callbacks, still replays and the GL probe. */
+    picture_layout++;
+    memcpy(old_raster, pending_out, sizeof old_raster);
+    replace_latest(0);
+    newest = -1; is_fresh = -1; video_queued_at = still_session = 0;
+    if (!++presentation) ++presentation;
+    suspended_session = presentation;
+  }
+  if (safe) {
+    memcpy(raster, p, sizeof raster);
+    frame_session = suspended_session;
+  } else {
+    watch_output = picture_mode = 0;
+    video_failed = 1;
+  }
+  lock_out(&lk);
+  if (!err) show_port(changed ? "updated" : "unchanged", p);
+  if (!safe) LOGE("[video] incompatible output change, readback %x, pool room %u", err, pool_room);
+}
+
 static int keep(omx_buffer *b, u32 layout)
 {
-  const u32 *p = port[1];
+  const u32 *p = raster;
   u32 row = p[14], rows = p[15] ? p[15] : p[13], w = (u32)now.cw, h = (u32)now.ch, t = GetTickCount(), need;
   static u32 slow, most, sum, count;
   int to;
@@ -980,8 +1079,9 @@ static int keep(omx_buffer *b, u32 layout)
       b->filled >= row * rows * 3 / 2 && p[4] >= 2 && p[5] <= p[4] - 2) {
     lock_in(&lk);
     if (generation != asked || !picture_mode || layout != picture_layout) { lock_out(&lk); return 0; }
+    kept_output = taking_output;
     replace_latest(b);
-    newest = -1; pic_w = (int)w; pic_h = (int)h; is_fresh = 1;
+    newest = -1; pic_w = (int)w; pic_h = (int)h; queued(FRESH_OUTPUT);
     video_pictures++;
     lock_out(&lk);
     return 1;
@@ -1011,8 +1111,9 @@ static int keep(omx_buffer *b, u32 layout)
   /* The UI can change layouts during a CPU copy. Only publish a frame
    * received for the layout which still owns the surface. */
   if (generation != asked || !picture_mode || layout != picture_layout) { lock_out(&lk); return 0; }
+  kept_output = taking_output;
   replace_latest(0);
-  pic_w = (int)w; pic_h = (int)h; newest = to; is_fresh = 1;
+  pic_w = (int)w; pic_h = (int)h; newest = to; queued(FRESH_OUTPUT);
   video_pictures++;
   lock_out(&lk);
   t = GetTickCount() - t;
@@ -1032,18 +1133,25 @@ static DWORD taker(void *unused)
     for (;;) {
       omx_buffer *b = 0;
       int recycle = 0;
-      u32 layout = 0;
+      u32 layout = 0, notice = 0;
       lock_in(&lk);
       if (picture_mode && generation == asked && wanted) {
-        if (retire_in != retire_out) { b = retired[retire_out++ % MOST]; recycle = 1; }
+        if (output_notice) notice = output_notice;
+        else if (retire_in != retire_out) { b = retired[retire_out++ % MOST]; recycle = 1; }
         else if (out_got != out_put) {
           layout = out_layout[out_got % MOST];
           b = out_full[out_got++ % MOST];
+          taking_output = out_got;
           recycle = layout != picture_layout;
         }
-        if (b) taking = 1;
+        if (b || notice) taking = 1;
       }
       lock_out(&lk);
+      if (notice) {
+        refresh_output(notice);
+        taking = 0;
+        continue;
+      }
       if (!b) break;
       if (!recycle && b->filled) {
         if (!ready_told) { ready_told = 1; LOG("[video] first picture: %u bytes", b->filled); }
@@ -1067,15 +1175,24 @@ const u8 *video_take(const u8 **uv, int *w, int *h, int *fresh, u32 *session, in
   /* An unconsumed packet from an earlier surface must not become the
    * next surface's first frame. keep() clears this mark on publication. */
   if (is_fresh < 0) { lock_out(&lk); return 0; }
+  int output = is_fresh == FRESH_OUTPUT;
   if (latest && frame_session && !reading) {
     reader = latest; reading = 1;
     *session = frame_session; *fresh = is_fresh; is_fresh = 0;
-    *w = pic_w; *h = pic_h; *stride = (int)port[1][14]; *rows = (int)port[1][15];
+    *w = pic_w; *h = pic_h; *stride = (int)raster[14]; *rows = (int)raster[15];
     r = reader->data; *uv = r + *stride * *rows;
   } else if (newest >= 0 && frame_session) {
     *session = frame_session; *fresh = is_fresh || showing != newest;
     is_fresh = 0; showing = newest;
     r = picture[newest]; *w = pic_w; *h = pic_h; *uv = r + pic_w * pic_h;
+  }
+  if (r) video_queued_at = 0;
+  /* A repaint of a previously acknowledged output is not a new decode.
+   * Preserve its original acknowledgement through repeated invalidations. */
+  if (r && output) {
+    extern _Atomic unsigned screen_drawn;
+    still_session = frame_session;
+    take_baseline = screen_drawn;
   }
   lock_out(&lk);
   return r;
@@ -1090,8 +1207,9 @@ void video_layout_changed(int leaving)
   if (previous_session && previous_session == frame_session) {
     /* Invalidate queued, in-progress and already published pictures.
      * The first opening of a new session has no previous surface. */
+    if (is_fresh == FRESH_OUTPUT) still_session = 0;  /* never rescue an unseen output */
     picture_layout++;
-    is_fresh = -1;
+    is_fresh = -1; video_queued_at = 0;
   }
   /* Do not detach a reader or alter showing. A draw already in progress
    * still owns its storage until it returns. A new session starts clean. */
@@ -1139,13 +1257,32 @@ static void threads(void)
   initialized = 1;
 }
 
+/* This runs on the session worker only after a quiet, authorized
+ * transition. No new decode, copied pixels or outstanding reader. The
+ * renderer must acquire the retained frame and confirm a new draw. */
+int video_repaint_still(void)
+{
+  if (!initialized) return 0;
+  lock_in(&lk);
+  int eligible = is_fresh < 0 && still_session && video_current(still_session) &&
+                 wanted && picture_mode && generation == asked && !reading && !taking &&
+                 kept_output == last_output && out_got == out_put &&
+                 (latest || newest >= 0) && take_baseline != screen_drawn;
+  if (eligible) {
+    queued(REVALIDATED_STILL);
+    video_repaints++;
+  }
+  lock_out(&lk);
+  return eligible;
+}
+
 void video_start(int w, int h, int x, int y, int cw, int ch)
 {
   threads();
   if (!initialized || unavailable || awaiting_release) { video_failed = 1; return; }
   lock_in(&lk);
   want.w = w; want.h = h; want.x = x; want.y = y; want.cw = cw; want.ch = ch;
-  frame_session = 0; newest = -1; latest = 0; slot_out = slot_in; slots_full = 0; video_failed = 0; wanted = 1; asked++;
+  frame_session = 0; video_queued_at = 0; newest = -1; latest = 0; slot_out = slot_in; slots_full = 0; video_failed = 0; wanted = 1; asked++;
   lock_out(&lk);
   SetEvent(work);
 }
@@ -1158,7 +1295,7 @@ void video_stop(void)
    * Additional stop requests must not keep moving its deadline. */
   if (!drain_progress) draining();
   can_park = carplay_link == LINK_READY && carplay_live == LIVE_NO && park_intent();
-  frame_session = 0; newest = -1; latest = 0; wanted = 0; slot_out = slot_in; asked++;
+  frame_session = 0; video_queued_at = 0; newest = -1; latest = 0; wanted = 0; slot_out = slot_in; asked++;
   lock_out(&lk);
   SetEvent(work);
 }

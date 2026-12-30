@@ -1,4 +1,4 @@
-"""Summarise local Pure 0.2.16 logs without exporting raw lines or coordinates."""
+"""Summarise local Pure 0.2.19 logs without exporting raw lines or coordinates."""
 import argparse
 import re
 from collections import Counter
@@ -57,6 +57,9 @@ MARKERS = (
     ("[car] once more: a piece is missing", "数据缺失后重试"),
     ("[car] once more: no picture came", "首帧超时"),
     ("[car] once more: pictures come", "解码停滞"),
+    ("[car] suspending for vehicle UI 0", "倒车界面接管"),
+    ("[car] suspending for vehicle UI 1", "电话界面接管，通话音频状态未知"),
+    ("[car] suspending for vehicle UI 2", "原厂媒体界面接管，暂停自动投屏"),
     ("[car] suspending for vehicle UI", "系统界面接管"),
     ("[car] vehicle UI released", "系统界面释放"),
     ("[view] camera released, requesting previous full view once", "倒车后申请恢复全屏"),
@@ -79,6 +82,11 @@ MARKERS = (
     ("[screen] slow direct rendering", "零拷贝超时，确认完成后改用纹理上传"),
     ("[screen] retry EGL image destroy", "重试释放 EGL 图像，等待明确确认"),
     ("[screen] EGL image release failed", "EGL 释放失败，禁止复用缓冲"),
+    ("[screen] waiting for GPU completion after deadline", "等待图形处理完成，继续隔离缓冲"),
+    ("[screen] GPU wait ended", "图形处理等待结束，仍需确认画面"),
+    ("[screen] awaiting renderer", "渲染停滞"),
+    ("[session] car reclaimed screen during camera handback", "相机交还时原厂收回画面，取消自动投屏"),
+    ("[session] camera release followed by a delayed tile", "相机退出后收到延迟缩窗"),
     ("[screen] rendering stalled", "渲染停滞"),
     ("[car] DiPO.exe has ended", "原厂接收进程结束"),
     ("[car] read interrupted", "暂时无法读取会话"),
@@ -107,7 +115,8 @@ def event(line):
     back = re.search(r"\[session\] stream returned in (\d{1,10}) ms", line)
     if back:
         return f"流状态恢复，间隔 {back[1]} 毫秒"
-    return next((desc for marker, desc in MARKERS if marker in line), None)
+    return next((desc for marker, desc in MARKERS if marker in line and
+                 (not marker[-1].isdigit() or re.search(re.escape(marker) + r"(?!\d)", line))), None)
 
 def report(path):
     totals = Counter()

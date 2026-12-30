@@ -2,7 +2,7 @@
  * approach from nis057489/Sensus-CarPlay-Core cfc112a, core/shared.c and
  * core/screen.c (GPL-2.0). Pure uses a short-lived image and a synchronous
  * completion barrier. Include only from screen.c with a current Qt GL context.
- * 2026-12-29: check EGL ownership on import and release across Qt handoffs. */
+ * 2026-12-30: check EGL ownership on import and release across Qt handoffs. */
 #pragma once
 enum { FB = 0x8D40, FB_BINDING = 0x8CA6, READ_FB = 0x8CA8, READ_FB_BINDING = 0x8CAA,
        COLOR0 = 0x8CE0, COMPLETE = 0x8CD5,
@@ -74,19 +74,22 @@ static const char packed_shader[] =
   " l=(l-0.0627)*1.1644;"
   " gl_FragColor=vec4(l+1.596*d.y,l-0.3918*d.x-0.813*d.y,l+2.0172*d.x,1.0);}";
 
-/* The same seven lines are used for the cheap rejection and the actual
+/* The same nine lines are used for the cheap rejection and the actual
  * readback. When R and B agree everywhere the import cannot tell the two
  * orders apart. Avoid an EGL round trip, readback and finish in that case.
  * This does not authorize an order: distinct samples still need a match. */
 static int probe_line(int i, int rows, int h)
 {
-  const int lines[] = { 0, h/4, h/2, h-1, rows, rows+h/4, rows+h/2-1 };
+  /* Keep all four luma samples. Add the UV quarter points to catch
+   * incomplete imports between the leading, middle and trailing lines.
+   * Read back only when the direct texture needs verification. */
+  const int lines[] = { 0, h/4, h/2, h-1, rows, rows+h/8, rows+h/4, rows+3*h/8, rows+h/2-1 };
   return lines[i];
 }
 
 static int distinguishable(const u8 *pixels, int rows, int h)
 {
-  for (int i = 0; i < 7; i++) {
+  for (int i = 0; i < 9; i++) {
     const u8 *line = pixels + probe_line(i, rows, h) * 768;
     for (int j = 0; j < 748; j += 4)
       if (line[j] != line[j+2]) return 1;
@@ -112,7 +115,7 @@ static int inspect_image(const u8 *pixels, int rows, int h)
   if (glGetError()) match = 0;
   if (match) direct.attach(FB, COLOR0, TEXTURE_2D, direct.tex, 0);
   if (!match || direct.status(FB) != COMPLETE) match = 0;
-  for (int i = 0; i < 7 && match; i++) {
+  for (int i = 0; i < 9 && match; i++) {
     int line = probe_line(i, rows, h);
     const u8 *original = pixels + line * 768;
     direct.read(0, line, 192, 1, RGBA, UNSIGNED_BYTE, samples);
@@ -236,6 +239,7 @@ static int direct_open(const u8 *pixels, int w, int h, int rows, u32 session)
     LOG("[screen] direct NV12 import verified for session %u, order %u", session, order);
   }
   glUseProgram(direct.shader);
+  if (verify) glUniform1i(glGetUniformLocation(direct.shader, "y"), 0);
   if (direct.width != w || direct.height != h) {
     const float dims[2] = { (float)w, (float)h };
     glUniform2fv(direct.dims, 1, dims);

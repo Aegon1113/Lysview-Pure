@@ -64,3 +64,14 @@ for line, label in [
 ]:
     assert event(line) == label, line
 print("PASS 8 / 8 handback and exit markers")
+
+for line, label in [
+    ("[car] suspending for vehicle UI 1", "电话界面接管，通话音频状态未知"),
+    ("[car] suspending for vehicle UI 2", "原厂媒体界面接管，暂停自动投屏"),
+    ("[car] suspending for vehicle UI 10", "系统界面接管"),
+    ("[screen] waiting for GPU completion after deadline", "等待图形处理完成，继续隔离缓冲"),
+    ("[screen] GPU wait ended, awaiting confirmed picture", "图形处理等待结束，仍需确认画面"),
+    ("[session] camera release followed by a delayed tile", "相机退出后收到延迟缩窗"),
+]:
+    assert event(line) == label, line
+print("PASS 6 / 6 recovery markers")

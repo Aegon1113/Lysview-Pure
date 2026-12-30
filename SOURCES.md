@@ -2,7 +2,15 @@
 
 Pure 0.2.5 的直接基线为 [Lystic317/lysviewv2.0](https://github.com/Lystic317/lysviewv2.0/tree/3d4481ffd7759bb0c4a5098dffde387fb5875c3f)，完整提交为 `3d4481ffd7759bb0c4a5098dffde387fb5875c3f`。上游标注的应用作者包括 Zephyre195 与 aaayd。这里区分直接取用的基线、基线内嵌的第三方文件和接口研究参考，避免把较早作者的工作归到 Pure 名下。
 
-Pure 版本修改日期为 2026-12-28 至 2026-12-29。改动过的程序文件在开头标有原链接、变更和日期。下表给出对应的上游版本，文件内原有的更早来源注释一并保留。主要功能差异见[更新记录](CHANGELOG.md)。
+Pure 版本修改日期为 2026-12-28 至 2026-12-30。改动过的程序文件在开头标有原链接、变更和日期。下表给出对应的上游版本，文件内原有的更早来源注释一并保留。主要功能差异见[更新记录](CHANGELOG.md)。
+
+## 0.2.18 补充
+
+[恢复测试入口](tests/check_recovery.py)及其[四套测试](tests/recovery/)由 Pure 项目补充，运行现有 ARM 程序与模拟测试环境。渲染、会话、窗口、触摸和诊断修改沿用下列上游代码与许可。
+
+## 0.2.17 补充
+
+[连续倒车首帧](tests/check_camera_first_frame.py)、[静止布局恢复](tests/check_static_return.py)和[图形中断恢复](tests/check_redraw.py)由 Pure 项目新增，复用本仓库已有的 ARM 程序测试环境。静止布局中的跨周期用例单独模拟 16 位计时回绕。测试限制见 [TESTING.md](TESTING.md)。
 
 ## 更早来源与适用范围
 

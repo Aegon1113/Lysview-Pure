@@ -1,6 +1,6 @@
 /* Upstream: https://github.com/Lystic317/lysviewv2.0/blob/3d4481ffd7759bb0c4a5098dffde387fb5875c3f/view/shell.cpp
  * aaayd/SPAppstore via SensusAuto and SensusMirror. See sls13n/sensus-sdk and sensus-capture.
- * Lysview Pure, modified 2026-12-29: Confirm the full-screen grant after startup or camera handback.
+ * Lysview Pure, modified 2026-12-30: Keep a pending first attachment and revalidate full-screen grants.
  * See SOURCES.md and NOTICE.txt for authors and licenses.
  */
 /* shell.cpp - the app's dealings with the unit's HMI: where on the screen it may draw, and when. Also what goes
@@ -166,6 +166,12 @@ public:
       if (entered && sameFull() && GetTickCount() - prepareAt < 3000) {
         entry = AUTHORIZED;
         LOG("[native] user preparation confirmed by full layout");
+      } else if (entered && (surfaceMode() == SURFACE_TILE || shortWindow()) &&
+                 GetTickCount() - prepareAt < 3000 && carplay_live == LIVE_NO &&
+                 carplay_entry_clear() && !cancelled) {
+        /* Automatic entry and a tap share one three-second grant window.
+         * Keep the same request and deadline until the full pair. */
+        LOG("[entry] intermediate tile, still awaiting initial full grant");
       } else cancelEntry();
     } else if (entry == AUTHORIZED && !sameFull()) {
       cancelEntry();
@@ -175,20 +181,31 @@ public:
                !grantPending && !grantWill && !carplay_wanted() && loaded) {
       enterApplication();
     }
-    if (surfaceMode() == SURFACE_OFF || surfaceMode() == SURFACE_TILE) firstLink = false;
+    if ((surfaceMode() == SURFACE_OFF || surfaceMode() == SURFACE_TILE) && !parked)
+      firstLink = false;
+    if (paired && firstLink && parked && detached && sameFull() && !grantPending &&
+        !cancelled && entry == IDLE && carplay_priority_clear() && carplay_live == LIVE_NO) {
+      /* The app was reopened while the cable was still out. Reuse
+       * this real grant rather than asking for another one. */
+      detached = returnNeeded = parked = false;
+      beginEntry(true);
+    }
     driveEntry();
     /* Polling can observe the target rectangle before the grant arrives.
      * Only the actual transition may consume a preview reconnect request. */
     if (requested && surfaceMode() == SURFACE_FULL && reconnectValid() && carplay_priority_clear())
       carplay_reconnect();
-    if (grantPending && cameraGrant && !sameFull() && carplay_priority_clear() &&
+    if (grantPending && (cameraGrant || (granted && (surfaceMode() == SURFACE_TILE || shortWindow()))) &&
+        !sameFull() && carplay_priority_clear() &&
         GetTickCount() - grantAt < 3000 && carplay_link == LINK_PHONE &&
         carplay_live == LIVE_NO && !screen_failed() && !video_blocked()) {
       /* An intermediate hidden, partial or unpaired layout is not a
        * full grant. Keep waiting without extending the original deadline. */
-      LOG("[session] waiting for paired full camera return");
+      if (cameraGrant) LOG("[session] waiting for paired full camera return");
+      else LOG("[entry] intermediate tile, still awaiting cable return");
     } else if (grantPending) {
       grantPending = false;
+      if (!cameraGrant) set("autoWaiting", 0);
       if (granted && GetTickCount() - grantAt < 3000 && sameFull() &&
           carplay_link == LINK_PHONE && carplay_priority_clear() && !video_blocked() && !screen_failed()) {
         if (cameraGrant) {
@@ -220,7 +237,7 @@ public:
 
   void publishFrame()
   {
-    if (shown && !published && screen_drawn != frameBaseline && allowed && !changing &&
+    if (shown && !published && screen_drawn != frameBaseline && screen_presented() && !video_waiting() && allowed && !changing &&
         lastSource == carplay_source() && carplay_drawable() && carplay_link == LINK_PHONE) {
       published = true;
       set("pictureHeight", FULL_H);
@@ -237,12 +254,13 @@ public:
   {
     if (grantPending || entry != IDLE || tilePending || reconnectPending) return;
     LOG("[view] full screen asked for");
-    if (sysui && !changing && allowed && surfaceMode() == SURFACE_TILE &&
+    if (sysui && !changing && allowed && (surfaceMode() == SURFACE_TILE || shortWindow()) &&
         carplay_link > 0 && carplay_live != LIVE_PAUSED && !screen_failed() && !video_blocked()) {
       if (!reconnect && !carplay_wanted() && carplay_live == LIVE_NO) {
         beginEntry(false);
         return;
       }
+      if (shortWindow() && (!carplay_priority_clear() || !sameLayout(last, sysui->getWidgetAttribute()))) return;
       /* Keep a second tap from cancelling a pending long-press before Will. */
       tilePending = true;
       reconnectPending = reconnect;
@@ -280,7 +298,7 @@ public:
     }
     if (what == 1 || what == 2) {
       cancelEntry();
-      firstLink = coldOpen = tilePending = reconnectPending = false;
+      cableWait = firstLink = coldOpen = tilePending = reconnectPending = false;
       cancelled = what == 2 && !v;
       grantWill = grantPending = returnNeeded = serviceLost = false;
       detached = false;
@@ -299,7 +317,12 @@ public:
       if (what == 2 && !v) nativeSeen = false;
     }
     if (what == 1) carplay_resize();
-    else if (what == 2) { carplay_show(v); set(Wanted, carplay_wanted()); }
+    else if (what == 2) {
+      bool retryInitial = v && carplay_live < LIVE_NO && !nativeSeen && !carplay_wanted() && sameFull();
+      carplay_show(v, retryInitial);
+      firstLink = retryInitial && carplay_wanted();
+      set(Wanted, carplay_wanted());
+    }
     else if (what == 3) carplay_press();
   }
 
@@ -352,7 +375,7 @@ public:
     if (described != now) { described = now; describe(sysui, now == 1); }
     if (blocked != awaitingFull || !sameLayout(l, last) || (loaded && !geometrySent)) {
       awaitingFull = blocked;
-      if (shown) screen_place(0, 0, 0, 0, 0);
+      if (shown || quietFull) screen_place(0, 0, 0, 0, 0);
       placedMode = SURFACE_OFF;    /* invalidate the previous frame even if only the bounds changed */
       last = l;
       LOG("[view] layout x=%d y=%d w=%d h=%d free from %d,%d state=%u", l.x, l.y, l.width, l.height, l.secondaryX, l.secondaryY, l.layoutState);
@@ -385,16 +408,45 @@ public:
     return surfaceMode() >= SURFACE_TILE && carplay_drawable() ? FULL_W * 4096 + FULL_H : 0;
   }
 
+  enum { FIRST_ATTACH_MS = 1200 };
+
   void show()
   {
     int mode = surfaceMode();
     /* Clear the previous layout before carplay_surface samples the
      * first-draw counter. A late completion cannot enable new input. */
-    if (shown && mode != placedMode && placedMode != SURFACE_OFF) screen_place(0, 0, 0, 0, 0);
-    bool retain = nativeSeen && (last.layoutState == 2 || mode == SURFACE_TILE ||
+    if ((shown || quietFull) && mode != placedMode && placedMode != SURFACE_OFF) screen_place(0, 0, 0, 0, 0);
+    // A short window can preserve a first cable wait or an outstanding
+    // link grant. Do not preserve an interrupted camera return from it.
+    bool partial = shortWindow();
+    bool partialReturn = grantPending && !cameraGrant && partial && GetTickCount() - grantAt < 3000;
+    bool retain = nativeSeen && (last.layoutState == 2 || mode == SURFACE_TILE || partialReturn ||
                                  (grantPending && cameraGrant && GetTickCount() - grantAt < 3000));
     if (mode == SURFACE_OFF && last.layoutState == 2 && retain) parked = true;
+    /* A short-source prompt can be followed by a tile before or after
+     * the physical disconnect. Keep only the prepared profile, never a
+     * stream or input. The first real attachment still needs a paired
+     * full grant. Do not infer a foreground launch from a restored tile. */
+    int cable = carplay_link, state = carplay_live;
+    bool shortSource = carplay_source() == ((FULL_W << 16) | 480);
+    // A tile can arrive just after attachment and before the first frame.
+    // Carry that edge once, only from an observed cable wait. Never treat a
+    // short source or a hidden app as a new connection.
+    bool attaching = (mode == SURFACE_TILE || partial) && cable == LINK_PHONE && cableWait &&
+                     GetTickCount() - readyAt < FIRST_ATTACH_MS && !shortSource &&
+                     carplay_refresh == REFRESH_OFF && entry == IDLE && !grantPending;
+    if (firstLink && !nativeSeen && !cancelled && confirmed && sameLayout(last, authorized) &&
+        (mode == SURFACE_TILE || last.layoutState == 2 || partial) && !screen_failed() && !video_blocked() &&
+        cable > 0 && (state == LIVE_NO || state == LIVE_ASKED) &&
+        (parked || (carplay_wanted() && (cable == LINK_READY || attaching ||
+          carplay_refresh >= REFRESH_EMPTY || shortSource)))) {
+      if (!parked) LOG("[entry] holding initial cable wait across tile");
+      retain = parked = true;
+      if (cable == LINK_READY || attaching) detached = true;
+      cableWait = false;
+    }
     carplay_surface(mode, last.x, last.y, last.width, last.height, retain);
+    set("shortGrant", partial ? 1 : 0);
     unsigned shape = carplay_source();
     if (shape != lastSource) {
       lastSource = shape;
@@ -405,18 +457,27 @@ public:
       set("sourceHeight", (int)(shape & 65535));
     }
     int next = pictureKey();
+    // Stale means no picture, not a new HMI layout. Keep only the
+    // authorized rectangle, with presentation and input revoked. A
+    // single new decoder output may arrive before the next GUI tick.
+    bool quiet = !next && (shown || quietFull) && mode == SURFACE_FULL &&
+                 mode == placedMode && allowed && carplay_live == LIVE_STALE &&
+                 carplay_link == LINK_PHONE && carplay_wanted() &&
+                 shape == ((FULL_W << 16) | FULL_H) && !screen_failed() && !video_blocked();
     if (next != shown || mode != placedMode) {
-      frameBaseline = screen_drawn;
+      if (!(quietFull && next && mode == SURFACE_FULL)) frameBaseline = screen_drawn;
       published = false;
       placedMode = mode;
     }
+    if (quiet && !quietFull) screen_quiet();
+    quietFull = quiet;
     shown = next;
     if (shown && mode == SURFACE_TILE) {
       int top = last.secondaryY > last.y ? last.secondaryY : last.y;
       screen_place(last.x, top, last.width, last.y + last.height - top, 1);
     } else if (shown) screen_place(last.x, last.y, last.width, last.height, 0);
-    else screen_place(0, 0, 0, 0, 0);
-    set(Locked, screen_failed() || video_blocked());
+    else if (!quietFull) screen_place(0, 0, 0, 0, 0);
+    syncVideoLock();
     set(Live, changing || awaitingFull ? LIVE_PAUSED : carplay_live);
     set(Wanted, carplay_wanted());
     set("pictureHeight", shown && published ? carplay_h : 0);
@@ -470,8 +531,21 @@ protected:
 private:
   static bool sameLayout(const SystemUI_LayoutInfo &a, const SystemUI_LayoutInfo &b)
   {
-    return a.x == b.x && a.y == b.y && a.width == b.width && a.height == b.height &&
-           a.secondaryX == b.secondaryX && a.secondaryY == b.secondaryY && a.layoutState == b.layoutState;
+    /* Only a tile uses the secondary banner. A full-screen poll can
+     * report zero for both unused coordinates while the original
+     * primary rectangle and its paired grant are unchanged. */
+    return a.layoutState == b.layoutState && a.x == b.x && a.y == b.y &&
+           a.width == b.width && a.height == b.height &&
+           (a.layoutState == 4 || (a.secondaryX == b.secondaryX && a.secondaryY == b.secondaryY));
+  }
+
+  bool shortWindow() const
+  {
+    /* Some launches are labelled full while still reporting a half-height
+     * rectangle. This is an invitation to request a real layout only. */
+    return confirmed && !changing && !awaitingFull && last.layoutState == 4 &&
+           last.width == FULL_W && last.height == 480 && last.x >= 0 && last.y >= 0 &&
+           last.x <= 768 - FULL_W && last.y <= 1024 - 480 && sameLayout(last, authorized);
   }
 
   bool reconnectValid() const
@@ -500,7 +574,7 @@ private:
 
   void enterApplication()
   {
-    if (!loaded || !sysui || changing || !allowed || surfaceMode() < SURFACE_TILE) {
+    if (!loaded || !sysui || changing || !allowed || (surfaceMode() < SURFACE_TILE && !shortWindow())) {
       set("autoWaiting", 0);
       return;
     }
@@ -514,6 +588,7 @@ private:
   void beginEntry(bool automatic)
   {
     if (entry != IDLE || grantPending || returnNeeded || carplay_wanted()) return;
+    if (firstLink && parked && !nativeSeen) detached = false;
     automaticEntry = automatic;
     cancelled = false;
     entry = sameFull() ? AUTHORIZED : VISIBLE;
@@ -533,7 +608,7 @@ private:
       return;
     }
     if (changing || entry == REQUESTED) return;
-    if (!allowed || surfaceMode() < SURFACE_TILE || (entry == AUTHORIZED && !sameFull())) {
+    if (!allowed || (surfaceMode() < SURFACE_TILE && !shortWindow()) || (entry == AUTHORIZED && !sameFull())) {
       cancelEntry();
       return;
     }
@@ -543,7 +618,7 @@ private:
       return;
     }
     if (entry == VISIBLE) {
-      if (surfaceMode() != SURFACE_TILE || (automaticEntry && !sameLayout(last, authorized))) {
+      if ((surfaceMode() != SURFACE_TILE && !shortWindow()) || (automaticEntry && !sameLayout(last, authorized))) {
         cancelEntry();
         return;
       }
@@ -560,6 +635,8 @@ private:
     if (!carplay_enter()) return;
     parked = false;
     firstLink = !nativeSeen;
+    cableWait = firstLink && link == LINK_READY;
+    readyAt = GetTickCount();
     entry = IDLE;
     set(Link, link);
     set(Wanted, 1);
@@ -571,13 +648,13 @@ private:
   {
     parked = false;
     carplay_resize();
-    if (carplay_link == LINK_READY) carplay_show(1); /* service came back before attachment */
+    if (carplay_link == LINK_READY) carplay_show(1, 0); /* service came back before attachment */
     else carplay_granted(0);
     set(Wanted, carplay_wanted());
   }
 
-  /* GUI-thread only. An already presented native frame is the prerequisite
-   * for remembering a connection. Never infer a grant from layout polling.
+  /* GUI-thread only. Remember either a presented native session or the
+   * first foreground cable wait. Never infer a grant from layout polling.
    * A closed service is distinct from an unreadable or unknown one. */
   void observeLink()
   {
@@ -585,11 +662,23 @@ private:
                          (cameraGrant && !carplay_priority_clear()) ||
                          carplay_link != LINK_PHONE || video_blocked() || screen_failed())) {
       grantPending = grantWill = false;
+      if (!cameraGrant) set("autoWaiting", 0);
       if (cameraGrant) LOG("[session] camera return cancelled by timeout or interruption");
       else LOG("[session] link return expired or interrupted");
     }
-    if (!sysui || !nativeSeen) return;
+    if (!firstLink || nativeSeen || parked || cancelled || carplay_link <= LINK_NONE ||
+        carplay_live == LIVE_PAUSED || !carplay_wanted()) cableWait = false;
+    else if (carplay_link == LINK_READY) {
+      cableWait = true;
+      readyAt = GetTickCount();
+    } else if (cableWait && GetTickCount() - readyAt >= FIRST_ATTACH_MS) cableWait = false;
+    bool initialWait = firstLink && parked && !cancelled;
+    if (!sysui || (!nativeSeen && !initialWait)) return;
     int link = carplay_link;
+    if (initialWait && (link <= LINK_NONE || carplay_live == LIVE_PAUSED)) {
+      firstLink = detached = returnNeeded = grantPending = parked = false;
+      return;
+    }
     if (screen_failed() || video_blocked() || link < LINK_NONE || carplay_live < LIVE_NO) {
       if (carplay_live == LIVE_STALE && link > 0 && !screen_failed() && !video_blocked()) return;
       nativeSeen = detached = returnNeeded = grantPending = serviceLost = parked = false;
@@ -618,15 +707,34 @@ private:
       return;
     }
     if (link != LINK_PHONE) return;
+    // A pending manual entry already owns this attachment. Do not let
+    // the link poll create a second request or cancel the user's tap.
+    if (entry != IDLE) {
+      detached = returnNeeded = false;
+      return;
+    }
     if (detached) {
       detached = false;
       if (parked || surfaceMode() == SURFACE_TILE) returnNeeded = true;
     }
+    if (initialWait && returnNeeded && !changing && !carplay_priority_clear() && carplay_entry_clear()) {
+      /* The media page actually owns the display. Leave a working
+       * manual action instead of a pending request that blocks taps. */
+      returnNeeded = false;
+      return;
+    }
     if (!returnNeeded || grantPending || changing || !confirmed || !sameLayout(last, authorized) ||
         !carplay_priority_clear() || carplay_live != LIVE_NO || !loaded) return;
-    if (!(sameFull() || (allowed && surfaceMode() == SURFACE_TILE) || last.layoutState == 2)) return;
+    if (!(sameFull() || (allowed && (surfaceMode() == SURFACE_TILE || (initialWait && shortWindow()))) ||
+          last.layoutState == 2)) return;
     returnNeeded = false;
+    if (initialWait && sameFull() && sameLayout(last, sysui->getWidgetAttribute())) {
+      LOG("[session] initial link on confirmed full view");
+      startAgain();
+      return;
+    }
     cameraGrant = false;
+    set("autoWaiting", 1);
     grantPending = true;
     grantWill = false;
     grantAt = GetTickCount();
@@ -680,8 +788,19 @@ private:
     pictureOnly = false;
   }
 
+  void syncVideoLock()
+  {
+    // A deadline blocks input until the original reader returns. A
+    // permanent failure has precedence over the transient waiting state.
+    int state = (screen_failed() || video_blocked()) ? 1 : screen_timed_out() ? 2 : 0;
+    if (state == 2 && sent[Locked] != 2) LOG("[screen] waiting for GPU completion after deadline");
+    if (!state && sent[Locked] == 2) LOG("[screen] GPU wait ended, awaiting confirmed picture");
+    set(Locked, state);
+  }
+
   void onBeat()
   {
+    syncVideoLock();
     observeLink();
     if (firstLink && (screen_failed() || video_blocked() || carplay_link < LINK_NONE ||
                       carplay_live < LIVE_NO || nativeSeen)) firstLink = false;
@@ -710,6 +829,18 @@ private:
     if (changed) { lastLive = live; set(Link, carplay_link); }
     bool redraw = changed || lastSource != carplay_source() || shown != pictureKey();
     if (redraw) show();
+    // A failed EGL lookup can consume the sole Qt notification of a
+    // static page. Coalesce retries with live frames and layout changes.
+    if (published && (!screen_presented() || video_waiting())) {
+      published = false;
+      set("pictureHeight", 0);
+    }
+    unsigned repaints = video_repaints;
+    if (shown && allowed && !changing && (seenRepaints != repaints || screen_retry_due(video_queued_at, pictures))) {
+      seenRepaints = repaints;
+      if (!redraw) view->quickWindow()->update();
+      redraw = true;
+    }
     if (shown && allowed && seen != pictures) {
       seen = pictures;
       activeTicks = 20;
@@ -745,7 +876,6 @@ private:
       LOG("[view] camera released, requesting previous full view once");
       sysui->requestFullScreenView();
     }
-    set(Locked, screen_failed() || video_blocked());
     set(Link, carplay_link); set(Size, carplay_size); set(Live, changing || awaitingFull ? LIVE_PAUSED : carplay_live);
   }
 
@@ -775,13 +905,15 @@ private:
   unsigned activeTicks = 0, rateFailure = 0;
   int described;                                       /* the tile: 0 to be given, 1 name and picture, 2 empty */
   unsigned beats, seen;
+  unsigned seenRepaints = 0;
   int shown;                                           /* the size of the picture that is on the screen, 0: none */
   int lastLive = -99, lastRefresh = -1, placedMode = SURFACE_OFF;
   unsigned frameBaseline = 0, lastSource = 0, prepareAt = 0;
   Entry entry = IDLE;
   bool automaticEntry = false, entryWill = false, coldOpen = false, unfolding = false;
-  bool cancelled = false, firstLink = false;
-  bool published = false;
+  bool cancelled = false, firstLink = false, cableWait = false;
+  unsigned readyAt = 0;
+  bool published = false, quietFull = false;
   bool confirmed = false, mayRecheck = false, reconnectPending = false;
   bool nativeSeen = false, parked = false, detached = false, serviceLost = false;
   bool grantPending = false, grantWill = false, returnNeeded = false, cameraGrant = false;

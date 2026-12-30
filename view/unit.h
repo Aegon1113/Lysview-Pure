@@ -1,5 +1,5 @@
 /* Upstream: https://github.com/Lystic317/lysviewv2.0/blob/3d4481ffd7759bb0c4a5098dffde387fb5875c3f/view/unit.h
- * Lysview Pure, modified 2026-12-29: Share grant and GPU lease status across the presentation threads.
+ * Lysview Pure, modified 2026-12-30: Share grant and GPU lease status across the presentation threads.
  * See SOURCES.md and NOTICE.txt for authors and licenses.
  */
 /* unit.h - what the files of Lysview share. Everything here is C; the window is C++ (shell.cpp). */
@@ -53,7 +53,7 @@ extern SHARED_ATOMIC int carplay_w, carplay_h;      /* decoded source size, neve
 unsigned carplay_source(void); /* actual SPS dimensions, high 16 bits = width */
 void carplay_start(void);
 void carplay_resize(void);                             /* the full size, for the next iPhone that connects; explicit opt-in only */
-void carplay_show(int on);                             /* it is shown whenever the app is in full view, until 0 or until it fails */
+void carplay_show(int on, int initial);                             /* it is shown whenever the app is in full view, until 0 or until it fails */
 enum { SURFACE_OFF, SURFACE_MOVING, SURFACE_TILE, SURFACE_FULL };
 void carplay_surface(int mode, int x, int y, int width, int height, int retain);
 void carplay_park(void);
@@ -89,6 +89,10 @@ void video_wait_stopped(void);
 const u8 *video_take(const u8 **uv, int *w, int *h, int *fresh, u32 *session, int *stride, int *rows);
 void video_done(void);
 void video_layout_changed(int leaving);
+int video_repaint_still(void);
+extern SHARED_ATOMIC u32 video_queued_at;        /* oldest unclaimed output, zero when acquired */
+int video_waiting(void);
+extern SHARED_ATOMIC unsigned video_repaints;  /* separate from actual decoder output */
 enum { DIRECT_SLOW_MS = 750, DIRECT_TIMEOUT_MS = 7000 };
 int screen_recovering(void);
 int screen_timed_out(void);
@@ -101,8 +105,11 @@ int screen_failed(void);                               /* terminal for this proc
 void screen_fail(void);
 void screen_place(int x, int y, int w, int h, int tile);
 void screen_draw(void);
+void screen_quiet(void);
+int screen_retry_due(u32 queued, u32 pictures);                        /* GUI beat, no driver calls */
 int screen_presented(void);                           /* current layout and decoder have a confirmed picture */
 extern SHARED_ATOMIC unsigned screen_drawn;
+extern SHARED_ATOMIC u32 screen_drawn_at;
 
 
 #ifdef __cplusplus

@@ -1,6 +1,6 @@
 /* Upstream: https://github.com/Lystic317/lysviewv2.0/blob/3d4481ffd7759bb0c4a5098dffde387fb5875c3f/view/screen.c
  * Rendering via aaayd/SensusAuto.
- * Lysview Pure, modified 2026-12-29: Preserve Qt state and reuse renderer objects on camera handback.
+ * Lysview Pure, modified 2026-12-30: Preserve Qt state and reuse renderer objects on camera handback.
  * See SOURCES.md and NOTICE.txt for authors and licenses.
  */
 /* screen.c - the iPhone's picture, two OpenGL ES 2 textures (brightness, and colour in pairs), drawn over Qt's own drawing.
@@ -60,7 +60,13 @@ static u32 texture_session;
 static void *resource_context, *resource_display;
 static u32 resource_epoch;
 static int context_gap;
+/* A Qt update request can run between EGL contexts. It is not an
+ * acknowledgement. Drop input immediately, then let the normal GUI
+ * beat schedule a bounded retry without touching driver state. */
+static _Atomic int repaint_pending;
+static u32 repaint_start, repaint_last;     /* protected by placement */
 _Atomic unsigned screen_drawn;
+_Atomic u32 screen_drawn_at;
 static _Atomic u32 presented_session;
 static _Atomic int failed;                            /* shared by the GUI, rendering and CarPlay threads */
 static _Atomic u32 direct_since, upload_wait;
@@ -76,7 +82,53 @@ void screen_fail(void) { failed = 1; }
 int screen_presented(void)
 {
   u32 session = presented_session;
-  return session && video_current(session) && !screen_failed() && presented_session == session;
+  u32 start = direct_since;
+  if (start && GetTickCount() - start >= 64 && start == direct_since) return 0;
+  return session && !repaint_pending && video_current(session) &&
+         !screen_failed() && presented_session == session;
+}
+
+static void defer_draw(u32 epoch)
+{
+  context_gap = 1;
+  lock_in(&placement);
+  if (epoch == layout_epoch && !screen_failed() && !repaint_pending && carplay_drawable()) {
+    repaint_start = repaint_last = GetTickCount();
+    repaint_pending = 1;
+  }
+  lock_out(&placement);
+}
+
+int screen_retry_due(u32 queued, u32 pictures)
+{
+  /* A request can be coalesced away before afterRendering even runs.
+   * Retry unclaimed publications on the GUI thread. Once EGL reports a
+   * gap its own bounded schedule supersedes this one. Never wake a
+   * healthy still page or try to render on a blocked native reader. */
+  static u32 last_request, missed_pictures, queued_start, latest_at;
+  if ((!repaint_pending && !queued) || direct_since || screen_failed() || !carplay_drawable()) return 0;
+  lock_in(&placement);
+  u32 tick = GetTickCount();
+  /* Continuous playback may end on a single update during a long
+   * context gap. Give the final real output its own retry budget. A
+   * scheduled retry is never itself reason to extend the deadline. */
+  if (queued && (queued != queued_start || missed_pictures != pictures)) {
+    queued_start = queued;
+    missed_pictures = pictures;
+    latest_at = tick;
+    if (repaint_pending) repaint_start = tick;
+  }
+  u32 start = repaint_pending ? repaint_start : latest_at;
+  u32 age = tick - start;
+  u32 last = repaint_pending ? repaint_last : last_request;
+  int due = (repaint_pending || queued) && age >= 40 && age < 2250 &&
+            tick - last >= (age < 480 ? 40u : 120u);
+  if (due) {
+    if (repaint_pending) repaint_last = tick;
+    last_request = tick;
+  }
+  lock_out(&placement);
+  return due;
 }
 
 /* A blocked import must expire even if it starves the decoder. A still
@@ -120,11 +172,23 @@ int screen_start(void)
   return 1;
 }
 
+/* A timeout revokes old draws, but a new packet on this same granted
+ * layout must not be discarded by a subsequent hide/show cycle. */
+void screen_quiet(void)
+{
+  lock_in(&placement);
+  presented_session = 0;
+  repaint_pending = 0;
+  layout_epoch++;
+  lock_out(&placement);
+}
+
 void screen_place(int x, int y, int w, int h, int tile)
 {
   lock_in(&placement);
   if (px != x || py != y || pw != w || ph != h || ptile != tile) {
     presented_session = 0;
+    repaint_pending = 0;
     layout_epoch++;
     video_layout_changed(pw > 0 && ph > 0);
   }
@@ -271,6 +335,14 @@ static int select_resources(void *ctx, void *dpy, u32 epoch)
   int handoff = context_gap || resource_epoch != epoch;
   resource_epoch = epoch;
   context_gap = 0;
+  if (handoff) {
+    /* A reused GL name proves neither the current import order nor
+     * the Y/UV bindings. Revalidate on the first draw of each layout
+     * or after an EGL gap, never once per steady-state frame. */
+    direct.checked = direct.ambiguous = 0;
+    direct.width = direct.height = direct.rows = 0;
+    texture_session = 0;
+  }
   if (state > 0 && resource_context == ctx && resource_display == dpy &&
       glIsProgram(program) && glIsTexture(texture[0]) && glIsTexture(texture[1]) &&
       (!handoff || (own_program(program, crop_location, -1, -1) &&
@@ -347,10 +419,10 @@ static void draw_frame(int *leased)
   /* A temporary gap between Qt contexts must not consume the first frame.
    * These are driver calls, so perform them outside both application locks. */
   void *ctx = direct.context ? direct.context() : 0;
-  if (direct.context && !ctx) { context_gap = 1; return; }
+  if (direct.context && !ctx) { defer_draw(epoch); return; }
   void *dpy = direct.display ? direct.display() : 0;
   if ((direct.display && !dpy) || (!direct.context && !glGetString(GL_VER))) {
-    context_gap = 1;
+    defer_draw(epoch);
     return;
   }
   u32 session = 0;
@@ -428,12 +500,16 @@ static void draw_frame(int *leased)
   if (state < 0) screen_fail();
   if (state > 0 && epoch == layout_epoch && video_current(session) && carplay_drawable()) {
     if (stride) imported = direct_open(luma, cw, ch, rows, session);
-    if (imported < 0) { context_gap = 1; return; }
+    if (imported < 0) { defer_draw(epoch); return; }
     if (screen_failed()) goto restore;
     if (!imported) {
       glUseProgram(program);
       int news = tw != tex_w || ch != tex_h || session != texture_session;
       int upload = stride || needs_upload == session;
+      if (news) {
+        glUniform1i(glGetUniformLocation(program, "y"), 0);
+        glUniform1i(glGetUniformLocation(program, "c"), 1);
+      }
       if (news || upload) {
         client_pixels(&unpack, 0);
         glGetIntegerv(ALIGNMENT, &align);
@@ -471,7 +547,7 @@ static void draw_frame(int *leased)
 
 restore:
   if (!context_current(ctx, dpy)) {
-    context_gap = 1;
+    defer_draw(epoch);
     /* Never restore Qt state to a replacement context. An outstanding
      * native image remains quarantined until the process exits. */
     if (direct.image) {
@@ -521,21 +597,35 @@ restore:
     reset_objects();
     gl_failed("release temporary render objects");
   }
-  if (stride && GetTickCount() - t >= DIRECT_SLOW_MS) pending = 0;
-  if (!screen_failed() && submitted && epoch == layout_epoch && video_current(session) && carplay_drawable() &&
-             (!stride || GetTickCount() - t < DIRECT_SLOW_MS)) {
+  if (stride && GetTickCount() - t >= DIRECT_SLOW_MS) {
+    /* Never publish a delayed direct draw. After a verified close,
+     * re-acquire the current output on the next callback using upload.
+     * Keep only a token, never the old pointer. A new output supersedes
+     * this one and any session/layout change revokes it. */
+    if (submitted && !direct.image && !screen_failed() && epoch == layout_epoch &&
+        video_current(session) && carplay_drawable()) {
+      pending = session;
+      defer_draw(epoch);
+    } else pending = 0;
+    return;
+  }
+  if (!screen_failed() && submitted && epoch == layout_epoch && video_current(session) && carplay_drawable()) {
     /* A camera takeover or unplug may have happened inside glFinish.
      * Only a fresh frame from the active view may enable touch again. */
     int announce = 0;
     lock_in(&placement);
-    if (epoch == layout_epoch && pending == session && pending_epoch == epoch &&
-        video_current(session) && !screen_failed()) {
-      pending = 0;
-      screen_drawn++;
-      presented_session = session;
-      announce = announced_session != session;
-      announced_session = session;
-      upload_wait = 0;
+    if (epoch == layout_epoch && pending_epoch == epoch && video_current(session) &&
+        !screen_failed() && carplay_drawable()) {
+      if (pending == session) {
+        pending = 0;
+        screen_drawn_at = GetTickCount();
+        screen_drawn++;
+        presented_session = session;
+        announce = announced_session != session;
+        announced_session = session;
+        upload_wait = 0;
+      }
+      repaint_pending = 0;
     }
     lock_out(&placement);
     if (announce) LOG("[screen] first picture drawn at %d,%d %dx%d, window %dx%d", x, y, w, h, view[2], view[3]);

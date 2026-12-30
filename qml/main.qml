@@ -1,5 +1,5 @@
 // Upstream: https://github.com/Lystic317/lysviewv2.0/blob/3d4481ffd7759bb0c4a5098dffde387fb5875c3f/qml/main.qml
-// Lysview Pure, modified 2026-12-29: Show the automatic CarPlay wait state and reserve actions for cancellation and recovery.
+// Lysview Pure, modified 2026-12-30: Mark connection faults and allow a confirmed short window to request full view.
 // See SOURCES.md and NOTICE.txt for authors and licenses.
 import QtQuick 2.0
 import "Theme.js" as T
@@ -32,6 +32,9 @@ Item {
     // the window already has the final dimensions.
     property bool fullGranted: full && live !== 3 && validArea && freeY === safeY && safeWidth === 748 && safeHeight === 856
     // A requested size is only a preference. Use the visible decoded source and a presented frame.
+    property int shortGrant: 0
+    property bool requestArea: shortGrant === 1 && full && validArea && safeWidth === 748 && safeHeight === 480 &&
+                               !sessionWanted && live !== 3 && !videoLocked && car > 0
     property bool nativeSource: sourceWidth === 748 && sourceHeight === 856
     property bool activeRequest: sessionWanted === 1 && live >= 0 && live < 3 && !videoLocked
     property bool frameReady: activeRequest && live === 2 && car === 2 && nativeSource && pictureHeight === 856
@@ -64,6 +67,7 @@ Item {
         if (car === -3) return "请停用 Pure"
         if (car === -2) return "车机版本不兼容"
         if (car === -1) return "无法启用投屏"
+        if (videoLocked === 2) return "等待画面恢复"
         if (videoLocked) return "视频已停用"
         if (car === 0) return "等待 CarPlay 连接"
         if (stale) return "画面未更新"
@@ -82,12 +86,17 @@ Item {
     property string detail: {
         if (car === -3) return "原厂参数恢复情况未知，请检查车机。"
         if (car === -2) return "当前软件版本不支持全屏投屏。"
-        if (car === -1) return "请检查车机状态后重试。"
+        if (car === -1) return "投屏服务不可用，请关闭并重新打开 Pure。〔C1〕"
+        if (videoLocked === 2) return "图形处理尚未完成，完成后自动恢复。"
         if (videoLocked) return "请退出应用后重试。"
         if (car === 0) return "正在识别车机，请稍候。"
         if (stale) return "收到新画面后会自动恢复，也可重新连接投屏。"
+        if (live === -4) return "解码器暂不可用，请稍后重试。〔V4〕"
+        if (live === -2) return "投屏请求未获应答，请稍后重试。〔C2〕"
         if (live === -3) return "请确认 iPhone 上已启用 CarPlay，然后重试。"
         if (live < 0) return "请稍后重试。"
+        if (requestArea && entering) return "正在申请 748×856 全屏，请稍候。"
+        if (requestArea) return "车机当前仅分配 748×480 区域。请重新申请全屏。"
         if (full && !fullGranted) return "等待车机提供 748×856 显示区域。"
         if (connecting && refreshState === 1) return "请保持 USB 连接，等待原生 748×856。"
         if (connecting && refreshState > 1) {
@@ -110,7 +119,7 @@ Item {
         if (videoLocked) return "已停用"
         if (car === 0) return "识别中…"
         if (entering) return ""
-        if (!full) return "进入全屏"
+        if (!full || requestArea) return "进入全屏"
         if (connecting || waiting) return "取消连接"
         if (!fullGranted) return "等待全屏"
         if (stale) return "重新连接"
@@ -198,12 +207,12 @@ Item {
                 anchors.bottom: parent.bottom
                 anchors.bottomMargin: panel.tall ? 58 : Math.max(8, Math.round((parent.height - 264) / 2))
                 enabled: visible && panel.visible && plane.car > 0 && !plane.videoLocked &&
-                         (plane.layoutState === 3 || plane.fullGranted || plane.connecting || plane.waiting)
+                         (plane.layoutState === 3 || plane.requestArea || plane.fullGranted || plane.connecting || plane.waiting)
                 label: plane.actionLabel
                 onTapped: {
                     if (!enabled || !visible) return
                     if (plane.canPrepare) { plane.command(4, 1); return }
-                    if (plane.layoutState === 3) { plane.fullScreenAsked(); return }
+                    if (plane.layoutState === 3 || plane.requestArea) { plane.fullScreenAsked(); return }
                     if (plane.connecting || plane.waiting) { plane.command(2, 0); return }
                     if (!plane.fullGranted) return
                     if (plane.stale) { plane.command(5, 1); return }

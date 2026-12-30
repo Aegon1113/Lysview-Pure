@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # Upstream: https://github.com/Lystic317/lysviewv2.0/blob/3d4481ffd7759bb0c4a5098dffde387fb5875c3f/tests/test_page.py
-# Lysview Pure, modified 2026-12-29: Exercise automatic entry, cancellation, frame visibility and native gestures.
+# Lysview Pure, modified 2026-12-30: Exercise automatic entry, cancellation, frame visibility and native gestures.
 # See SOURCES.md and NOTICE.txt for authors and licenses.
 """Drives the packaged page on a PC the way view/shell.cpp does on the unit.
 
@@ -199,6 +199,24 @@ for mismatch in (dict(safeHeight=480), dict(safeWidth=744), dict(freeY=72),
     tap("action")
     did("no connection without valid native grant")
     place(4)
+# The standalone dimensions above never authorize a request. The shell
+# explicitly confirms when a short window can ask for the native area.
+tell(safeHeight=480, shortGrant=1)
+for fault in (0, -2, -4):
+    tell(car=2,live=fault)
+    look("short-grant-"+str(fault))
+    check("short window keeps error detail", {0:"748×480", -2:"C2", -4:"V4"}[fault] in root.property("detail"))
+    check("valid short rectangle permits only a layout request", root.property("requestArea") and
+          part("action").isEnabled() and not root.property("fullGranted") and inactive_area("touch"))
+    n=len(full)
+    tap("action")
+    check("short window only asks HMI",len(full)==n+1 and not commands)
+full.clear()
+tell(autoWaiting=1,live=0)
+check("short window asks once while waiting", "正在申请" in root.property("detail") and
+      not part("action").isVisible() and inactive_area("touch"))
+tell(shortGrant=0,car=1,live=0,autoWaiting=0)
+place(4)
 # A finger held over the old primary button must not hit Cancel when the
 # automatic start arrives first, even where both buttons overlap.
 key = part("action")
@@ -307,6 +325,10 @@ tap("touch"); did("no tap on stale picture")
 tap("action"); did("reconnect from stale page", (5,1))
 tell(live=3)
 tap("action"); did("priority suppresses reconnect")
+tell(live=2, videoLocked=2)
+check("late GPU completion is distinct from a permanent block", not part("action").isEnabled()
+      and inactive_area("touch") and root.property("headline") == "等待画面恢复"
+      and "自动恢复" in root.property("detail"))
 tell(live=-5, videoLocked=1)
 check("unsafe decoder cannot be restarted", not part("action").isEnabled() and root.property("headline") == "视频已停用")
 tap("action"); did("no reconnect while decoder unavailable")
@@ -500,9 +522,9 @@ manifest = raw.removeprefix(codecs.BOM_UTF16_LE).decode("utf-16-le")
 check("manifest CRLF only", manifest.endswith("\r\n") and not re.search(r"(?<!\r)\n|\r(?!\n)", manifest))
 settings = configparser.ConfigParser(interpolation=None)
 settings.read_string(manifest)
-check("manifest v0.2.16", settings["Framework"]["BuildVersion"] == '"v0.2.16"')
+check("manifest v0.2.19", settings["Framework"]["BuildVersion"] == '"v0.2.19"')
 check("manifest Release", settings["Framework"]["AppStatus"] == '"Release"')
-for field, expected in (("ApplicationCategory", 3), ("AudioOutputPriority", 1), ("ApplicationVersion", 18)):
+for field, expected in (("ApplicationCategory", 3), ("AudioOutputPriority", 1), ("ApplicationVersion", 21)):
     check("packaged %s = %d" % (field, expected), re.search(r"(?m)^%s\s*=\s*%d\s*$" % (field, expected), manifest))
 with open(os.path.join(PKG, "Lysview.exe"), "rb") as f:
     executable = f.read().lower()

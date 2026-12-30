@@ -1,5 +1,5 @@
 /* Upstream: https://github.com/Lystic317/lysviewv2.0/blob/3d4481ffd7759bb0c4a5098dffde387fb5875c3f/view/carplay.c
- * Lysview Pure, modified 2026-12-29: Preserve healthy static views and confirmed camera handbacks.
+ * Lysview Pure, modified 2026-12-30: Preserve the foreground cable wait until first presentation.
  * See SOURCES.md and NOTICE.txt for authors and licenses.
  */
 /* carplay.c - the phone's CarPlay picture in full view, from the unit's own programs.
@@ -28,12 +28,27 @@ enum { RETRY_HANDOFF = 1, RETRY_ENTRY = 2, RETRY_ATTACHED = 3 };
 enum { WIRE_IDLE, WIRE_WATCH, WIRE_RELEASE, WIRE_REQUEST, WIRE_FRAMES, WIRE_ORIGINAL_KEY };
 enum { SHORT_SOURCE = (FULL_W << 16) | 480, WIRE_WATCH_MS = 7000,
        WIRE_RELEASE_MS = 2500, WIRE_FRAMES_MS = 5000 };
-static _Atomic u32 released_at, return_delay;
+static _Atomic u32 released_at, return_delay, grant_at;
 /* Layout events and the camera notification use different queues. A
  * recently presented full view may qualify for one camera handback.
  * Neither a timestamp nor the window dimensions confer permission. */
-static _Atomic u32 departed_at, camera_request_at;
-enum { RETURN_NONE, RETURN_PAUSED, RETURN_READY };
+static _Atomic u32 departed_at, camera_request_at, full_history;
+/* The request deadline ends at the paired grant. An authorized return
+ * remains interruptible while this same link waits for its first picture,
+ * including a decoder retry or a stream already in progress. It never
+ * authorizes a layout request by itself. */
+enum { RETURN_NONE, RETURN_PAUSED, RETURN_READY, RETURN_STARTING, RETURN_IN_PLACE };
+static int starting_camera(int phase)
+{
+  return phase == RETURN_STARTING || phase == RETURN_IN_PLACE;
+}
+static void finish_camera_start(void)
+{
+  int expected = camera_return;
+  if (!starting_camera(expected)) return;
+  __c11_atomic_compare_exchange_strong(&camera_return, &expected, RETURN_NONE,
+                                       __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+}
 enum { RETURN_WAIT_MS = 200, FACTORY_WAIT_MS = 800, RETURN_WINDOW_MS = 3000, STREAM_GRACE_MS = 650 };
 enum { CAMERA_SKEW_MS = 600, CAMERA_HIDDEN_MS = 6500 };
 static int recent(u32 now, u32 since, u32 window)
@@ -48,6 +63,16 @@ enum { NATIVE_WAIT_MS = 1600, STALE_MS = 6000, RECONNECT_SETTLE_MS = 600 };
 /* Only the worker owns teardown. A UI request is consumed once, in the
  * same projection, after checking the current vehicle priority again. */
 static _Atomic unsigned reconnect_request, projection_id, clear_at, entry_at;
+/* An explicit foreground start can span a short-source rejection and
+ * a physical reattachment. This latch ends at the first picture, a real
+ * interruption, cancellation or loss of the foreground surface. It is
+ * never set by a camera return or by a background reconnect. */
+static _Atomic int media_entry, opening_attach;
+static int starting_on_media(void)
+{
+  u32 stamp = entry_at;
+  return !clear_at && stamp && GetTickCount() - stamp < 250;
+}
 int carplay_priority_clear(void)
 {
   u32 stamp = clear_at;
@@ -104,7 +129,11 @@ static int available_now(void)
 {
   u32 screen, owner;
   if (!peek(SCREEN, &screen, 4) || !screen || !peek(screen + 0x1C, &owner, 4)) return 0;
-  return !loaned(owner) && !priority_ui(word(STATUS));
+  /* A media selection may arrive between the worker poll and the
+   * pending foreground transition. Apply the same veto on each recheck. */
+  u32 status = word(STATUS);
+  return !loaned(owner) && !priority_ui(status) &&
+         (status != SAID_MEDIA || media_entry || !wanted);
 }
 static int poke(u32 at, const void *from, u32 n)
 {
@@ -313,7 +342,7 @@ static int interrupted(int suspended)
   /* MEDIA is a screen, not an audio-focus notification. A deliberate start
    * there is OK. Never take it back after a call or after the user leaves us. */
   return is.status == SAID_MEDIA && wanted && (full || taken) &&
-         (suspended || (taken && said != SAID_MEDIA));
+         (suspended || !media_entry || (taken && said != SAID_MEDIA));
 }
 static const u32 unit_size[6] = { 748, 480, 134, 86, 8, 60 }, our_size[6] = { FULL_W, FULL_H, 134, 153, 8, 30 };      /* 748 pixels are 134 mm */
 
@@ -437,6 +466,16 @@ static int look(int suspended)                                  /* 0: process ab
   is.screen = word(SCREEN); is.input = word(INPUT);
   is.session = word(SESSION); is.status = word(STATUS); if (!is.screen || !peek(is.screen + 0x1C, &is.owner, 4)) is.owner = ~0u;
   is.stream_known = peek(STREAM, &stream, 1); is.stream = stream;
+  if (is.status != SAID_MEDIA || loaned(is.owner)) media_entry = 0;
+  else if (!media_entry && opening_attach && !suspended && !handoff_pending &&
+           full && wanted && armed && !taken && is.owner == OWNER_CAR &&
+           (carplay_link == LINK_READY || is.session <= 2)) {
+    /* A disconnected foreground wait can land on the ordinary media
+     * menu while the cable is out. No video request is made until the
+     * real link comes up. A selection during playback still wins. */
+    media_entry = 1;
+    LOG("[entry] foreground cable wait on media page");
+  }
   if (guarded && !is.stream && (player_gets == ALL || !*guarded)) player_gets = FIRST;
   if (told[0] != is.session || told[1] != is.status || told[2] != is.owner || told[3] != is.stream)
     LOG("[car] iPhone %u, on the screen %u, owner %u, stream %u", told[0] = is.session, told[1] = is.status, told[2] = is.owner, told[3] = is.stream);
@@ -805,6 +844,7 @@ static void process_touch(int reset);
 /* ---- the thread that does all this ---- */
 static void end_live(int how)
 {
+  full_history = 0;
   LOG("[car] end (%d): %u pictures, %u key pictures, %u kB, the largest %u bytes, emptied %u times; decoded %u, drawn %u", how, count.pictures, count.keys, count.bytes >> 10, count.most, count.freed, video_pictures, screen_drawn);
   if (gate.hidden) LOG("[ring] the unit's player: %u pictures kept from it, %u times it was faster", gate.hidden, gate.slipped);
   gate.hidden = gate.slipped = 0;
@@ -814,6 +854,9 @@ static void end_live(int how)
   process_touch(1);
   video_stop();
   give_back();
+  /* A rejected short source has no frame. Keep the unchanged foreground
+   * menu eligible while waiting for the requested cable cycle. */
+  if (!opening_attach || how != LIVE_NO || !full || !wanted) media_entry = 0;
   if (!unreadable) restore_touches();
   carplay_w = carplay_h = 0; source_shape = 0; mismatch = 0; memset(&stream_is, 0, sizeof stream_is); memset(&count, 0, sizeof count);
 }
@@ -823,8 +866,11 @@ static DWORD worker(void *unused)
   u32 looked = 0, listed = 0, changed = 0, since = 0, tries = 0, decoded = 0, decoded_at = 0, given = 0, reported = 0;
   int ready = 0, state = 0, suspended = 0, visible = 0;
   int opened = 0, waiting_ring = 0, prior_native = 0;
+  u32 waiting_epoch = 0, wait_picture_at = 0, confirmed_packets = 0;
+  int waiting_picture = 0, repainted = 0;
   u32 ring_since = 0, ring_check = 0;
   u32 drawn = 0, drawn_at = 0, last_probe = 0, missing_at = 0;
+  int check_camera_owner = 0;
   int missing = 0, was_connected = 0, camera_seen = 0, wait_next_link = 0;
   int reported_size = -1, retry_decode = 0, resume_decode = 0, settling = 0;
   u32 retired_at = 0, wait_from = 0;
@@ -874,6 +920,7 @@ static DWORD worker(void *unused)
         continue;
       }
       if (!look(suspended)) {
+        full_history = media_entry = opening_attach = 0;
         wire = WIRE_IDLE;
         carplay_refresh = REFRESH_OFF;
         entry_at = clear_at = reconnect_request = 0;
@@ -953,6 +1000,7 @@ static DWORD worker(void *unused)
           state ? "connection" : "idle", wanted);
       if (!connected) {
         restarted_service = 0;
+        if (!opening_attach) media_entry = 0;
         grant_retry = reconnect_request = 0;
         retry_decode = wanted && full;
         settling = 0;
@@ -961,8 +1009,10 @@ static DWORD worker(void *unused)
       }
       was_connected = connected;
     }
+    if (wait_next_link) finish_camera_start();
     if (!connected || ending || video_blocked() || screen_failed() || !armed) {
       resume_decode = 0;
+      full_history = 0;
       departed_at = camera_request_at = 0;
       camera_return = RETURN_NONE;
     }
@@ -972,6 +1022,7 @@ static DWORD worker(void *unused)
     /* Priority UI owns both rendering and input. Never reassert ownership while
      * interrupted. Discard buffered data and wait for a clean screen transition. */
     if (handoff_pending || interrupted(suspended)) {
+      full_history = media_entry = opening_attach = 0;
       waiting_ring = grant_retry = 0;
       late_reply = 0;
       entry_at = clear_at = reconnect_request = 0;
@@ -993,7 +1044,8 @@ static DWORD worker(void *unused)
                         (full || (transient && from_full));
         camera_seen = 0;
       }
-      if (!suspended && wanted && connected && state && carplay_live == LIVE_YES &&
+      if (!suspended && wanted && connected && armed &&
+          ((state && carplay_live == LIVE_YES) || starting_camera(camera_return)) &&
           (full || (transient && from_full)) && (is.status == SAID_CAMERA || loaned(is.owner))) {
         camera_return = RETURN_PAUSED;
       }
@@ -1041,23 +1093,20 @@ static DWORD worker(void *unused)
       if ((camera_seen || resume_decode) && wanted && armed && connected && full)
         retry_decode = RETRY_HANDOFF;
       resume_decode = 0;
-      /* With an unchanged full layout there is no GUI grant callback.
-       * Cover the same short pre-frame interval as carplay_granted(1). */
-      if (camera_seen && camera_return == RETURN_PAUSED && full && wanted && armed &&
-          connected && (is.status == SAID_OTHER || is.status == SAID_CARPLAY))
-        camera_request_at = now;
-      /* A parked window may be handed back directly or via a tile.
-       * The GUI must validate the grant and own changes to user intent.
-       * Don't resurrect an intent that was cancelled during the drain. */
-      if (camera_seen && camera_return == RETURN_PAUSED && armed && connected && (!full || !wanted) &&
+      if (camera_seen && camera_return == RETURN_PAUSED && armed && connected &&
           (is.status == SAID_OTHER || is.status == SAID_CARPLAY) && !loaned(is.owner)) {
-        /* A stale wanted bit must not start playback on a later unrelated
-         * layout after this return expires or is cancelled by a call. */
-        wanted = 0;
+        /* A retained full layout needs no second grant. A parked window
+         * still has to receive one from the GUI. Do not reinstate a
+         * cancelled handback if the user left during decoder drain. */
         released_at = now;
         return_delay = is.status == SAID_OTHER ? RETURN_WAIT_MS : FACTORY_WAIT_MS;
+        int next = RETURN_IN_PLACE;
+        if (!full || !wanted) {
+          wanted = 0;
+          next = RETURN_READY;
+        }
         int expected = RETURN_PAUSED;
-        __c11_atomic_compare_exchange_strong(&camera_return, &expected, RETURN_READY,
+        __c11_atomic_compare_exchange_strong(&camera_return, &expected, next,
                                              __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
       } else camera_return = RETURN_NONE;
       suspended = 0; carplay_live = LIVE_NO;
@@ -1067,13 +1116,16 @@ static DWORD worker(void *unused)
     }
     if (looked == now) {
       clear_at = (is.status == SAID_OTHER || is.status == SAID_CARPLAY) && !loaned(is.owner) ? now : 0;
-      if (is.status == SAID_MEDIA) departed_at = camera_request_at = 0;
+      if (is.status == SAID_MEDIA) {
+        departed_at = camera_request_at = 0;
+        finish_camera_start();
+      }
       entry_at = is.status == SAID_MEDIA && is.owner == OWNER_CAR ? now : clear_at;
     }
     if (camera_return == RETURN_READY && ((full && wanted) || (!clear_at && looked == now) ||
         now - released_at >= CAMERA_HIDDEN_MS)) {
       camera_return = RETURN_NONE;
-      if (mode == SURFACE_OFF) carplay_show(0);
+      if (mode == SURFACE_OFF) carplay_show(0, 0);
     }
     if (screen_failed() || video_blocked()) {
       if (carplay_live != LIVE_NO_DECODER)
@@ -1119,6 +1171,11 @@ static DWORD worker(void *unused)
     }
     if (!state) {
       if (!go) { waiting_ring = 0; if (carplay_live > 0) carplay_live = LIVE_NO; continue; }
+      /* A camera grant can race a media selection in the same HMI turn.
+       * Recheck the owner on a fresh poll after one observation interval.
+       * The layout grant alone never confirms a return of the stream. */
+      if (camera_return == RETURN_STARTING && grant_retry == RETRY_HANDOFF &&
+          (looked != now || !clear_at || (int)(now - grant_at) < 20)) continue;
       if (late_reply) {
         /* Do not queue requests behind a busy receiver. Keep observing
          * the link and system UI. A late status still has to pass the
@@ -1215,11 +1272,27 @@ static DWORD worker(void *unused)
           continue;
         }
         LOGE("[car] given up after %u tries", tries); int how = tries > 3 ? LIVE_NO_PICTURE : LIVE_NO_ANSWER; armed = wanted = 0; state = 0; end_live(how); continue; }
+      check_camera_owner = camera_return == RETURN_STARTING;
       since = decoded_at = drawn_at = GetTickCount(); decoded = video_pictures;
+      waiting_picture = 0;
       missing = 0; first_draw = drawn = screen_drawn; visible = 0; need_key = 1; lost = 0; given = count.pictures;
       continue;
     }
     if (!taken) continue;
+    if (check_camera_owner && looked == now) {
+      check_camera_owner = 0;
+      /* A menu change can be coalesced with the projection reply.
+       * Withdraw if the car has already reclaimed the surface before
+       * the stream started, even if the menu looks unchanged. */
+      if (camera_return == RETURN_STARTING && carplay_live == LIVE_ASKED &&
+          is.owner == OWNER_CAR && is.stream_known && !is.stream) {
+        LOG("[session] car reclaimed screen during camera handback");
+        carplay_park();
+        state = taken = 0;
+        end_live(LIVE_NO);
+        continue;
+      }
+    }
     int was_short = mismatch;
     read_ring(now);
     if (wire == WIRE_WATCH && was_short && native_source() && need_key) {
@@ -1305,7 +1378,7 @@ static DWORD worker(void *unused)
           source_shape = last_source;
           wait_next_link = 1;
         } else if (wanted) {
-          carplay_show(0);
+          carplay_show(0, 0);
           carplay_live = LIVE_NO_PICTURE;
         }
       }
@@ -1328,11 +1401,13 @@ static DWORD worker(void *unused)
       if (now - since > 20000) tries = 0;
     }
     if (screen_drawn != drawn) {
-      drawn = screen_drawn; drawn_at = now;
+      drawn = screen_drawn; drawn_at = now; confirmed_packets = count.pictures;
       visible = 1;
       if (native_source() && carplay_live == LIVE_YES) {
+        opening_attach = 0;
         prior_native = 1;
         camera_request_at = 0;
+        if (starting_camera(camera_return)) finish_camera_start();
       }
     }
     int gpu_wait = screen_recovering();
@@ -1340,23 +1415,37 @@ static DWORD worker(void *unused)
       /* No queued press from a frozen frame can survive the handback. */
       visible = 0; first_draw = screen_drawn; process_touch(1);
     }
-    if (screen_timed_out() ||
-        (!gpu_wait && carplay_live == LIVE_YES && now - drawn_at >= 2500 && now - decoded_at < 500 &&
-         available_now() && screen_drawn == drawn && !screen_recovering())) {
-      LOGE("[screen] rendering stalled");
-      screen_fail();
-      continue;
+    /* A missing context or delayed Qt callback is not an ownership
+     * failure. Keep the current authorized stream, but revoke input until
+     * an actual draw. The renderer alone can retire a held GPU reader. */
+    if (!gpu_wait && carplay_live == LIVE_YES && now - drawn_at >= 2500 && now - decoded_at < 500 &&
+        available_now() && screen_drawn == drawn && !screen_recovering() && visible) {
+      LOG("[screen] awaiting renderer on current surface");
+      visible = 0; first_draw = drawn; process_touch(1);
     }
-    /* A list or paused album can be event-driven: the next frame is
-     * produced only after the next tap. Silence alone does not invalidate
-     * the last confirmed presentation. A layout change keeps the feed
-     * but still requires screen_presented() below before any new input. */
+    /* A healthy, already presented list needs no traffic. After a
+     * confirmed layout change allow a new frame first. If none arrives,
+     * re-present the exact last acknowledged output once on that layout.
+     * A new packet, session, interrupted draw or lost owner disqualifies it.
+     * Never synthesize a phone tap to get out of the wait. */
+    int valid_view = connected && taken && wanted && visible && is.stream_known && is.stream &&
+                     is.status == said && is.owner == OWNER_PHONE && native_source() &&
+                     (mode == SURFACE_FULL || mode == SURFACE_TILE) && !gpu_wait;
+    int presented = screen_presented() && !video_waiting();
+    if (!valid_view || carplay_live != LIVE_YES || presented) waiting_picture = 0;
+    else if (!waiting_picture || waiting_epoch != touch_epoch) {
+      waiting_epoch = touch_epoch;
+      waiting_picture = 1; repainted = 0; wait_picture_at = now;
+    } else if (!repainted && now - wait_picture_at >= 900 && now - came >= 900 &&
+               now - decoded_at >= 900 && confirmed_packets == count.pictures &&
+               looked == now && carplay_drawable() && !lost && !need_key &&
+               waiting_epoch == touch_epoch && video_repaint_still()) {
+      repainted = 1;
+      LOG("[session] revalidating static picture on confirmed layout");
+    }
     if (carplay_live == LIVE_YES && is.stream && now - came >= STALE_MS &&
-        now - decoded_at >= STALE_MS && !transient &&
-        !(connected && taken && wanted && visible && is.stream_known &&
-          is.status == said && is.owner == OWNER_PHONE && native_source() &&
-          (mode == SURFACE_FULL || mode == SURFACE_TILE) &&
-          !gpu_wait)) {
+        now - decoded_at >= STALE_MS && !transient && !gpu_wait &&
+        !(valid_view && (presented || (waiting_picture && now - wait_picture_at < STALE_MS)))) {
       LOG("[session] no fresh video, suppressing stale input");
       visible = 0; first_draw = screen_drawn; touch_epoch++;
       carplay_live = LIVE_STALE;
@@ -1376,7 +1465,7 @@ static DWORD worker(void *unused)
        * a frame from this session actually reached the renderer. */
       if ((looked == now || !visible || !input_rect.addr) && is.input && word(STATUS) == said) place_touches(a);
       if (carplay_live == LIVE_YES)
-        process_touch(!visible || screen_drawn == first_draw || !screen_presented() ||
+        process_touch(!visible || screen_drawn == first_draw || !screen_presented() || video_waiting() ||
                       (!is.stream && now - decoded_at >= 120));
     }
     if (now - reported > (now - since < 20000 ? 1000u : 10000u)) {
@@ -1466,29 +1555,54 @@ static void process_touch(int reset)
   static touch t[64];
   static int (*name_finger)(BYTE, const u32 *, u32);
   static int done, waits, tried;
-  static u32 before, named_at, polled;
-  if (reset) { before = GetTickCount() - 1; done = presses; waits = 0; return; }
-  if (GetTickCount() - polled < 8) return;
-  polled = GetTickCount();
+  static u32 named_at, polled;
+  static touch retired;
+  static int fence, reopening = 1;
+  if (reset) { reopening = 1; done = presses; waits = 0; return; }
   u32 k[4] = { 0 }, thread, now = GetTickCount();
+  if (now - polled < 8) return;
+  if (now - polled > 1500) reopening = 1;
+  polled = now;
   int n = 0, i, from = -1;
   if (!tried) { name_finger = finger_call(); tried = 1; }
   if (!name_finger || !is.input || !taken || !full || !wanted || ending || screen_failed()) return;
   int pressed = done != presses;
   thread = word(is.input + 8);
-  if (thread && peek(thread + 0x100, k, 16) && !k[0]) {
-    n = (int)(k[3] - k[2]) / (int)sizeof(touch);
-    if (n < 1 || n > 64 || !peek(k[2], t, (u32)n * sizeof(touch))) n = 0;
+  if (!thread || !peek(thread + 0x100, k, 16) || k[0] ||
+      k[3] - k[2] > sizeof t || (k[3] - k[2]) % sizeof(touch) ||
+      (k[3] != k[2] && !peek(k[2], t, k[3] - k[2]))) {
+    reopening = 1; done = presses; waits = 0; return;
   }
-  if (k[0]) { done = presses; waits = 0; return; } /* one is being passed on, and all further ones of that number */
-  for (i = n - 1; i >= 0 && t[i].finger == t[n - 1].finger && (!before || (int)(whole(t[i].time) - before) > 0); i--) {
-    if (t[i].down) from = i; else if (from >= 0) break;      /* the touch before, of the same number */
+  n = (int)((k[3] - k[2]) / sizeof(touch));
+  /* Find the actual start before testing its age. A timestamp cut in the
+   * middle of a contact would turn the tail into a second, valid swipe. */
+  for (i = n - 1; i >= 0; i--) {
+    if (t[i].finger != t[n - 1].finger) continue;
+    if (t[i].down) from = i;
+    else if (i != n - 1) break;
   }
-  if (from >= 0 && (int)(now - whole(t[from].time)) > 1500) from = -1;      /* an old one, that was not for the picture */
+  /* Snapshot the queue on handback. Follow its last retired record as
+   * older entries fall off the front. A 16-bit clock wrap cannot make a
+   * retained contact new again. Keep retiring a held finger until release.
+   * A full FIFO (60 records) may already have lost the original down. */
+  if (fence > n) fence = n;
+  while (fence > 0 && memcmp(&retired, &t[fence - 1], sizeof retired)) fence--;
+  /* A real first-frame tap can arrive before this first poll. Require
+   * both a new HMI press and an origin at or after the confirmed draw.
+   * Even then, no part of a previously retired gesture is eligible. */
+  int resumed = reopening;
+  reopening = 0;
+  if ((resumed && (!pressed || from < 0 || (int)(whole(t[from].time) - screen_drawn_at) < 0)) ||
+      (from >= 0 && (from < fence || (!from && n >= 60) ||
+                     (int)(now - whole(t[from].time)) > 1500))) {
+    fence = n;
+    if (n) retired = t[n - 1];
+    done = presses; waits = 0; return;
+  }
   int swipe = 0;
   if (from >= 0 && !pressed && now - named_at > 100) {       /* until then DiPO.exe may still have what was just passed on */
     const touch *f = &t[from];
-    for (i = from + 1; i < n; i++) if (t[i].down && apart(t[i].x, f->x) + apart(t[i].y, f->y) > 24) swipe = 1;
+    for (i = from + 1; i < n; i++) if (t[i].finger == f->finger && t[i].down && apart(t[i].x, f->x) + apart(t[i].y, f->y) > 24) swipe = 1;
     /* what is outside the picture is kept as "up, in its corner": this one came in from there */
     if (from && !f[-1].down && f[-1].x == (u32)carplay_x && f[-1].y == (u32)carplay_y && whole(f->time) - whole(f[-1].time) < 60) swipe = 0;
   }
@@ -1496,7 +1610,7 @@ static void process_touch(int reset)
    * The existing event transport receives no rescaled finger coordinates. */
   if (from >= 0 && (t[from].x - (u32)carplay_x >= FULL_W ||
                     t[from].y - (u32)carplay_y >= FULL_H)) {
-    done = presses; waits = 0; before = now; return;
+    done = presses; waits = 0; fence = n; retired = t[n - 1]; return;
   }
   if (from < 0 || (!pressed && !swipe)) {
     if (pressed && ++waits > 50) {
@@ -1505,9 +1619,9 @@ static void process_touch(int reset)
     }
     return;
   }
-  before = whole(t[n - 1].time); named_at = now; done = presses; waits = 0;
+  fence = n; retired = t[n - 1]; named_at = now; done = presses; waits = 0;
   if (word(STATUS) != said || word(INPUT) != is.input || !word(is.input + 0x38) ||
-      word(is.screen + 0x1C) != OWNER_PHONE || ending || !full || !wanted || !screen_presented()) return;
+      word(is.screen + 0x1C) != OWNER_PHONE || ending || !full || !wanted || !screen_presented() || video_waiting()) return;
   /* shortcut: of a touch during which the 16 bits begin anew, what came after that and before this call is left out; matters once in thousands */
   int e = name_finger(1, &t[from].finger, t[from].time);
   LOGD("[touch] finger %u from %u at %u,%u: %d; %d kept%s", t[from].finger, t[from].time, t[from].x, t[from].y, e, n, swipe ? "; a swipe that the page was not told of" : "");
@@ -1520,10 +1634,14 @@ void carplay_start(void)
   if (!started) carplay_link = LINK_CLOSED;
 }
 void carplay_resize(void) { if (full && carplay_link > 0 && carplay_live != LIVE_PAUSED && !ending && !screen_failed() && !video_blocked()) { armed = 1; new_size = 1; } }
-void carplay_show(int on)
+void carplay_show(int on, int initial)
 {
   if (on && (!full || carplay_live == LIVE_PAUSED || ending || screen_failed() || video_blocked())) return;
+  opening_attach = on && initial;
+  if (opening_attach && carplay_live < LIVE_NO) grant_retry = RETRY_ENTRY;
+  media_entry = on && starting_on_media();
   if (!on) {
+    full_history = 0;
     departed_at = camera_request_at = 0;
     camera_return = RETURN_NONE;
     armed = new_size = grant_retry = reconnect_request = 0;
@@ -1534,9 +1652,10 @@ void carplay_granted(int camera)
 {
   if (!full || carplay_link != LINK_PHONE || !carplay_priority_clear() ||
       ending || screen_failed() || video_blocked()) return;
-  /* A second reverse may arrive after a confirmed camera grant but
-   * before its first draw. This is never set by an ordinary launch. */
-  camera_request_at = camera ? GetTickCount() : 0;
+  camera_request_at = 0;
+  media_entry = opening_attach = 0;
+  camera_return = camera ? RETURN_STARTING : RETURN_NONE;
+  grant_at = GetTickCount();
   grant_retry = RETRY_HANDOFF;
   wanted = 1;
 }
@@ -1551,6 +1670,8 @@ int carplay_enter(void)
     grant_retry = 0;
     return 0;
   }
+  media_entry = starting_on_media();
+  opening_attach = 1;
   wanted = 1;
   return 1;
 }
@@ -1575,6 +1696,7 @@ int carplay_wanted(void) { return wanted && !ending; }
  * This never prepares a size or requests playback in the background. */
 void carplay_park(void)
 {
+  full_history = media_entry = opening_attach = 0;
   departed_at = camera_request_at = 0;
   wanted = 0;
   camera_return = RETURN_NONE;
@@ -1582,6 +1704,7 @@ void carplay_park(void)
 }
 void carplay_manual_full(void)
 {
+  full_history = 0;
   departed_at = camera_request_at = 0;
   camera_return = RETURN_NONE;
 }
@@ -1607,9 +1730,41 @@ void carplay_surface(int mode, int x, int y, int width, int height, int retain)
   if (mode == SURFACE_FULL && !native_view(x, y, width, height)) mode = SURFACE_OFF;
   if (surface == mode && (mode != SURFACE_FULL ||
       (carplay_x == x && carplay_y == y && area_w == width && area_h == height))) return;
-  if (full && mode != SURFACE_FULL && carplay_live == LIVE_YES && native_source() &&
-      wanted && armed && carplay_link == LINK_PHONE && screen_drawn != first_draw)
-    departed_at = GetTickCount();
+  if (full && mode != SURFACE_FULL) {
+    /* A shrink may precede the camera event. Once full view is gone,
+     * only the ordinary brief notification skew can qualify it. */
+    if (wanted && armed && carplay_link == LINK_PHONE) {
+      u32 now = GetTickCount();
+      int live = carplay_live == LIVE_YES && native_source();
+      if (live && screen_drawn != first_draw) full_history = now;
+      if (starting_camera(camera_return) || (live && recent(now, full_history, STALE_MS)))
+        departed_at = now;
+    }
+  }
+  /* Repeating an identical grant invalidates the display and input, but
+   * does not erase the last full presentation on this connection. Keep
+   * its timestamp unchanged until an actual new draw. */
+  if (mode == SURFACE_OFF || mode == SURFACE_TILE ||
+      (mode == SURFACE_FULL && (surface != SURFACE_MOVING || !from_full ||
+       carplay_x != x || carplay_y != y || area_w != width || area_h != height)))
+    full_history = 0;
+  /* A delayed tile can follow a camera release on the retained full
+   * layout. Only the first paired transition before video starts qualifies.
+   * Never re-request a grant the HMI already supplied on our request. */
+  if (mode == SURFACE_TILE && surface == SURFACE_MOVING && from_full &&
+      camera_return == RETURN_IN_PLACE && carplay_live != LIVE_YES &&
+      recent(GetTickCount(), released_at, CAMERA_SKEW_MS) && wanted && armed &&
+      carplay_link == LINK_PHONE && carplay_priority_clear() && !ending) {
+    int expected = RETURN_IN_PLACE;
+    if (__c11_atomic_compare_exchange_strong(&camera_return, &expected, RETURN_READY,
+                                             __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {
+      wanted = 0;
+      LOG("[session] camera release followed by a delayed tile");
+    }
+  }
+  /* Will alone may be followed by the same authorized full layout.
+   * Retire this handback only when the window actually leaves it. */
+  if (mode == SURFACE_OFF || mode == SURFACE_TILE) finish_camera_start();
   if (mode == SURFACE_MOVING) { moving_since = GetTickCount(); from_full = full; }
   full = 0;
   reconnect_request = 0;
@@ -1624,9 +1779,10 @@ void carplay_surface(int mode, int x, int y, int width, int height, int retain)
   surface = mode;
   touch_epoch++;
   if (mode == SURFACE_FULL) full = 1;
+  if (mode == SURFACE_OFF || mode == SURFACE_TILE) opening_attach = 0;
   if (mode == SURFACE_OFF || (mode == SURFACE_TILE && carplay_live != LIVE_YES)) {
     if (camera_return == RETURN_READY && mode == SURFACE_OFF && !retain) {
-      carplay_show(0);
+      carplay_show(0, 0);
     } else if (camera_return == RETURN_NONE) {
       if (retain) {
         /* Park immediately, but keep the bounded correlation token.
@@ -1634,11 +1790,11 @@ void carplay_surface(int mode, int x, int y, int width, int height, int retain)
         wanted = 0;
         new_size = grant_retry = reconnect_request = 0;
       }
-      else carplay_show(0);
+      else carplay_show(0, 0);
     }
   }
 }
-void carplay_press(void) { if (full && !screen_recovering() && carplay_drawable() && screen_drawn != first_draw && screen_presented()) presses++; }
+void carplay_press(void) { if (full && !video_waiting() && !screen_recovering() && carplay_drawable() && screen_drawn != first_draw && screen_presented()) presses++; }
 void carplay_end(void)
 {
   if (!started) return;

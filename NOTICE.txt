@@ -112,3 +112,17 @@ Lysview Pure 0.2.16, modified 2026-12-29. Retain verified static pages,
 match delayed camera and window notifications, and recheck EGL ownership
 after a window change. Native dimensions and input geometry are unchanged.
 Simulator and desktop tests only. Vehicle behavior remains unverified.
+
+Lysview Pure 0.2.17, modified 2026-12-29. Separate a pending camera
+grant from the wait for presentation. Revalidate an unchanged static
+frame on a confirmed layout and retry temporary context gaps without
+retaining a GPU lease. Extend ARM recovery and input tests.
+
+Lysview Pure 0.2.18, modified 2026-12-29. Preserve verified still-frame
+identity, retry missing render notifications, wait for confirmed GPU
+completion, and guard camera return, media handoff and gesture boundaries.
+The vehicle manages audio. Hardware testing remains necessary.
+
+Lysview Pure 0.2.19, modified 2026-12-30. Carries the 0.2.18 first-connect
+hotfix into application release 21. Recheck the foreground cable wait,
+layout grants and the decoder's NV12 output geometry after a handoff.
